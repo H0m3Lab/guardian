@@ -6,7 +6,7 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
-## [0.5.0] - unreleased
+## [0.5.0] - 2026-12-22
 
 First public release. Versions 0.1 to 0.4 were developed and run privately on three servers (read-only hardware
 monitor, peer link and combined view, replication observer, DR actions from the page, DR schedule).
