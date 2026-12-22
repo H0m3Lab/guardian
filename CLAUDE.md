@@ -90,7 +90,8 @@ CHANGELOG line. Older settings files must keep loading (see `dr.homelab_dir` →
   `192.0.2.10`, `tank`, `primary` / `standby` in code, tests and docs.
 - Credentials (`.cred`) and the peer key stay on the flash of the server that uses them; never exported, synced,
   logged or returned by the API. DR action output is redacted.
-- The pages are behind Unraid's login; every change is a POST with Unraid's CSRF token. The daemon socket is root-only.
+- The pages are behind Unraid's login; every change is a POST with Unraid's CSRF token, checked by Unraid
+  and again by `api.php` (sent as `ug_token` too, because Unraid 7.4 removes `csrf_token` after its check). The daemon socket is root-only.
 
 ## Releases
 

@@ -43,9 +43,14 @@
       return r.json().then(function (j) { if (!r.ok) throw new Error(j.error || ('HTTP ' + r.status)); return j; });
     });
   }
+  // Unraid's page-global token, twice: Unraid checks csrf_token and (7.4) then removes it, so api.php reads its own copy.
+  function setToken(f) {
+    var t = typeof csrf_token !== 'undefined' ? csrf_token : '';
+    f.set('csrf_token', t); f.set('ug_token', t);
+  }
   function post(action, body) {
     var f = new URLSearchParams();
-    f.set('csrf_token', (typeof csrf_token !== 'undefined' ? csrf_token : '')); // Unraid's page-global token
+    setToken(f); // Unraid's page-global token
     f.set('action', action);
     f.set('body', JSON.stringify(body));
     return fetch(API, { method: 'POST', credentials: 'same-origin', cache: 'no-store', body: f }).then(function (r) {
@@ -622,7 +627,7 @@
         panel.querySelector('.ug-sch-cancel').onclick = function () { panel.innerHTML = ''; dr(el); };
         panel.querySelector('.ug-sch-go').onclick = function () {
           var f = new URLSearchParams(), n = panel.querySelector('.ug-sch-name');
-          f.set('csrf_token', (typeof csrf_token !== 'undefined' ? csrf_token : '')); f.set('action', a); f.set('confirm', n ? n.value : '');
+          setToken(f); f.set('action', a); f.set('confirm', n ? n.value : '');
           postForm(f).then(function () { panel.innerHTML = ''; dr(el); })
             .catch(function (e) { panel.querySelector('.ug-sch-msg').innerHTML = '<div class="ug-note ug-note-bad">' + esc(e.message) + '</div>'; });
         };
@@ -645,7 +650,7 @@
         var panel = el.querySelector('#ug-dr-panel');
         panel.innerHTML = '<p class="ug-muted">Checking both servers…</p>';
         var f = new URLSearchParams();
-        f.set('csrf_token', (typeof csrf_token !== 'undefined' ? csrf_token : '')); f.set('action', 'dr-prepare');
+        setToken(f); f.set('action', 'dr-prepare');
         f.set('dr_action', b.getAttribute('data-a')); f.set('mode', b.getAttribute('data-m')); f.set('force', b.getAttribute('data-f'));
         postForm(f).then(function (p) { preview(el, panel, b.textContent, p); }).catch(function (e) { panel.innerHTML = '<div class="ug-note ug-note-bad">' + esc(e.message) + '</div>'; });
       };
@@ -679,7 +684,7 @@
     panel.querySelector('.ug-dr-cancel').onclick = function () { panel.innerHTML = ''; };
     panel.querySelector('.ug-dr-go').onclick = function () {
       var f = new URLSearchParams();
-      f.set('csrf_token', (typeof csrf_token !== 'undefined' ? csrf_token : '')); f.set('action', 'dr-start'); f.set('nonce', p.nonce);
+      setToken(f); f.set('action', 'dr-start'); f.set('nonce', p.nonce);
       (d.tokens || []).forEach(function (t) { f.set('c_' + t.key, panel.querySelector('[name="c_' + t.key + '"]').value); });
       postForm(f).then(function () { panel.innerHTML = ''; dr(el); })
         .catch(function (e) { msg(panel.querySelector('.ug-dr-msg'), false, e.message); });

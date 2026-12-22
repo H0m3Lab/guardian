@@ -25,6 +25,9 @@ monitor, peer link and combined view, replication observer, DR actions from the 
   is still read).
 
 ### Fixed
+- Saving settings and starting DR actions from the page works on Unraid 7.4 (Unraid removes its token after checking it,
+  so Guardian's own check always refused).
+- A fresh install starts at once with its own disks only (it needed a settings file that nothing had written yet).
 - The drill refuses to run when a dataset named `<pool>/verify` exists that it did not make (it would have deleted it), and
   stops containers that Docker starts by itself.
 - VMs with spaces in their names are exported and shut down. A demote stops when a VM keeps running, or when the config

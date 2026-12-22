@@ -288,3 +288,27 @@ func TestWriteStaysInsideShare(t *testing.T) {
 		t.Fatal(err)
 	}
 }
+
+func TestFirstRun(t *testing.T) {
+	d := t.TempDir()
+	p := filepath.Join(d, "guardian", "config.json")
+	v := Versions{Dir: filepath.Join(d, "guardian", "versions")}
+	if made, err := FirstRun(p, v, time.Now()); err != nil || !made {
+		t.Fatalf("fresh install: %v %v", made, err)
+	}
+	c, err := Load(p)
+	if err != nil || len(c.Targets) != 1 || c.Targets[0].Type != "host" || c.DR.Enabled || len(c.Peers) != 0 {
+		t.Fatalf("starting settings: %v %+v", err, c)
+	}
+	os.WriteFile(p, []byte("{broken"), 0o600)
+	if made, _ := FirstRun(p, v, time.Now()); made {
+		t.Fatal("a damaged file was replaced")
+	}
+	os.Remove(p)
+	if made, _ := FirstRun(p, v, time.Now()); made {
+		t.Fatal("started over although saved versions exist")
+	}
+	if _, id, err := LoadWithFallback(p, v); err != nil || id == "" {
+		t.Fatalf("missing file: saved version not used: %v", err)
+	}
+}

@@ -23,7 +23,6 @@ array_started() { grep -qs '^mdState="STARTED"' /var/local/emhttp/var.ini; }
 
 start() {
   running && { echo "guardian already running"; return 0; }
-  [ -f $CFG ] || { echo "guardian: no config at $CFG (see Settings > Guardian)"; return 0; }
   [ -f $LOG ] && [ "$(stat -c %s $LOG)" -gt 2097152 ] && mv -f $LOG $LOG.1
   local mode=$1 extra=()
   [ "$mode" = auto ] && { array_started && mode="" || mode=ram; }

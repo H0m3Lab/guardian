@@ -32,7 +32,7 @@ changes to Docker, VMs, shares or the array outside the DR scripts you run, no c
 
 ## Requirements
 
-- Unraid 7.0 or newer.
+- Unraid 7.0 or newer (install, update, reboot and removal tested on 7.4.1).
 - Hardware monitoring: a BMC with Redfish (e.g. Dell iDRAC 8 or newer) or IPMI over LAN, and a **read-only** account
   on it. Without a BMC you still get disk and pool state.
 - Disaster recovery: two Unraid servers with a ZFS pool of the same name and the DR scripts set up (see the guide).
@@ -49,7 +49,9 @@ A **Guardian** tab appears in the top menu. Updates show on Unraid's Plugins pag
 
 ## Quick start
 
-1. **Settings → This server:** a short name for this server and the addresses other servers reach it on.
+1. **Settings → This server:** the addresses other servers reach it on, and a telemetry folder on a pool (without one, the
+   history is kept in memory and lost at a reboot). The first start uses the server's host name as its name: give your
+   servers different names (Unraid: Settings → Identification) before you install Guardian.
 2. **Settings → Hardware this server reads:** add each BMC (Redfish URL or IPMI host). **Settings → Credentials on
    this server:** enter the read-only account for each one (stored on the flash drive, never shown again, never sent
    to other servers).

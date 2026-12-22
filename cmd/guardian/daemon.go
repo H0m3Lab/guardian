@@ -57,13 +57,18 @@ func runDaemon(cfgPath, dataOverride string, observeEvery, peerEvery time.Durati
 	log.SetFlags(log.LstdFlags)
 	pluginDir := filepath.Dir(cfgPath)
 	versions := config.Versions{Dir: filepath.Join(pluginDir, "versions")}
+	if made, err := config.FirstRun(cfgPath, versions, time.Now()); err != nil {
+		log.Printf("first start: settings not written: %v", err)
+	} else if made {
+		log.Printf("first start: wrote %s with this server's own disks only; add the rest on the Settings page", cfgPath)
+	}
 	cfg, restored, err := config.LoadWithFallback(cfgPath, versions)
 	if err != nil {
 		log.Printf("config: %v", err)
 		return 1
 	}
 	if restored != "" {
-		log.Printf("config.json was not valid; running on saved version %s (fix or re-save the settings)", restored)
+		log.Printf("config.json was missing or not valid; running on saved version %s (fix or re-save the settings)", restored)
 	}
 	if l, _ := versions.List(); len(l) == 0 { // keep the file as it was before this version first ran (rollback)
 		if b, err := os.ReadFile(cfgPath); err == nil {

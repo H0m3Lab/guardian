@@ -56,7 +56,7 @@ if ($method === 'POST') {
   // a page of another site is refused even if it knew the token (browsers send these headers, scripts cannot fake them)
   if (!in_array($_SERVER['HTTP_SEC_FETCH_SITE'] ?? 'same-origin', ['same-origin', 'none'], true)) ug_fail(403, 'cross-site request');
   $var = @parse_ini_file('/var/local/emhttp/var.ini');
-  $token = $_POST['csrf_token'] ?? '';
+  $token = $_POST['ug_token'] ?? '';   // the page sends Unraid's token here too: Unraid 7.4 removes csrf_token after its own check
   if (!$var || empty($var['csrf_token']) || !is_string($token) || !hash_equals($var['csrf_token'], $token)) ug_fail(403, 'invalid csrf token');
   $actions = ['config', 'credential', 'peer-preview', 'peer-add', 'peer-remove', 'import-preview', 'import-apply', 'restore'];
   $a = $_POST['action'] ?? '';

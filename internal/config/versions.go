@@ -125,9 +125,6 @@ func LoadWithFallback(path string, v Versions) (*Config, string, error) {
 	if err == nil {
 		return c, "", nil
 	}
-	if os.IsNotExist(err) {
-		return nil, "", err
-	}
 	list, _ := v.List()
 	for _, ver := range list {
 		b, rerr := v.Read(ver.ID)
@@ -139,6 +136,29 @@ func LoadWithFallback(path string, v Versions) (*Config, string, error) {
 		}
 	}
 	return nil, "", err
+}
+
+// FirstRun writes the starting settings of a fresh install (this server's name and its own disks; nothing else is
+// polled), so the Settings page works at once. Only when there is neither a settings file nor a saved version: an existing
+// or damaged file is never replaced. Proven: config_test.go TestFirstRun.
+func FirstRun(path string, v Versions, now time.Time) (bool, error) {
+	if list, _ := v.List(); fileExists(path) || len(list) > 0 {
+		return false, nil
+	}
+	c := &Config{Schema: CurrentSchema, ThisServer: hostname()}
+	if !idRe.MatchString(c.ThisServer) {
+		c.ThisServer = "server"
+	}
+	c.Targets = []Target{{ID: c.ThisServer + "-host", Server: c.ThisServer, Type: "host"}}
+	if !idRe.MatchString(c.Targets[0].ID) { // a very long host name
+		c.Targets[0].ID = "host"
+	}
+	c.applyDefaults()
+	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
+		return false, err
+	}
+	_, err := WriteConfig(path, c, v, "initial", now)
+	return err == nil, err
 }
 
 // WriteConfig saves a validated config atomically to path, after storing a version of it.
