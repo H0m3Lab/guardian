@@ -1,0 +1,8 @@
+Menu="Guardian:3"
+Title="Replication"
+Tag="refresh"
+Markdown="false"
+---
+<link type="text/css" rel="stylesheet" href="<?autov('/plugins/guardian/css/guardian.css')?>">
+<div id="ug-replication" class="ug" data-view="replication"><p class="ug-muted">Loading…</p></div>
+<script src="<?autov('/plugins/guardian/js/guardian.js')?>"></script>

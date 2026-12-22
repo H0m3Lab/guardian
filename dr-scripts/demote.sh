@@ -1,0 +1,52 @@
+#!/bin/bash
+# Turn THIS server (the current primary) into the standby.
+# Normally called by the peer's `promote.sh --planned`; can be run by hand.
+#   1. stop all compose apps and shut down running VMs
+#   2. final config export + final replication to the peer (only if the peer is a reachable standby)
+#   3. role=standby, Docker + VM manager stopped and disabled, datasets read-only, service IP released
+# Options: --no-final-sync  (skip step 2, e.g. peer unreachable and you accept losing recent changes)
+. "$(cd "$(dirname "$0")" && pwd)/standby-lib.sh"
+FINAL=1; [ "$1" = --no-final-sync ] && FINAL=0
+LOG=$LOGDIR/standby-promote.log
+exec > >(tee -a $LOG) 2>&1
+r=$(role); [ "$r" = primary ] || { log "role is '$r', not primary - nothing to demote"; exit 1; }
+log "=== DEMOTE $(hostname) begin"
+# checked before anything is stopped, so a missing standby costs no downtime
+[ $FINAL = 0 ] || [ "$(peer cat $ROLE_FILE 2>/dev/null)" = standby ] || { log "peer is not a reachable standby - aborting, nothing was stopped (--no-final-sync skips this)"; exit 1; }
+# a first export while everything still runs: when it cannot work, find out before stopping anything (a second, final one follows)
+[ $FINAL = 0 ] || $SB/sync-config.sh --wait || { log "config export FAILED (see standby-sync.log) - aborting, nothing was stopped"; exit 1; }
+
+if docker info >/dev/null 2>&1; then
+  for app in $(apps_order | tr ' ' '\n' | tac); do
+    d=$PROJECTS/$app; [ -d "$d" ] || continue
+    (cd "$d" && docker compose down --timeout 30) >/dev/null 2>&1 && log "stopped $app" || log "stop $app FAILED"
+  done
+  left=$(docker ps -q | wc -l)
+  # shellcheck disable=SC2046  # one argument per container id
+  [ $left -gt 0 ] && { log "stopping $left leftover containers"; docker stop $(docker ps -q) >/dev/null; }
+fi
+if virsh list --name >/dev/null 2>&1; then
+  while IFS= read -r vm; do virsh shutdown "$vm" </dev/null >/dev/null && log "shutdown $vm"; done < <(vm_names)
+  for _ in $(seq 1 60); do [ -z "$(vm_names)" ] && break; sleep 2; done
+  while IFS= read -r vm; do virsh destroy "$vm" </dev/null >/dev/null && log "forced off $vm"; done < <(vm_names)
+  # a VM that still runs would keep writing after the last snapshot. Proven: tests/dr-safety.sh
+  [ -z "$(vm_names)" ] || { log "VMs still running: $(vm_names | tr '\n' ' ')- aborting, still primary (apps stopped)"; exit 1; }
+fi
+
+if [ $FINAL = 1 ]; then
+  [ "$(peer cat $ROLE_FILE 2>/dev/null)" = standby ] || { log "peer is not a reachable standby - aborting (apps are stopped; rerun or use --no-final-sync)"; exit 1; }
+  $SB/sync-config.sh --wait || { log "config export FAILED (see standby-sync.log) - aborting, still primary (apps stopped)"; exit 1; }
+  log "config export done"
+  $SB/replicate.sh frequent --wait && $SB/replicate.sh nightly --wait || { log "final replication FAILED - aborting, still primary (apps stopped)"; exit 1; }
+  log "final replication done"
+fi
+
+echo standby > $ROLE_FILE
+services_disable
+$EMCMD cmdStatus=Apply
+for _ in $(seq 1 60); do pgrep -x dockerd >/dev/null || pgrep -x libvirtd >/dev/null || break; sleep 2; done
+log "docker + libvirt stopped and disabled"
+for ds in $ALL_DS; do zfs set readonly=on $POOL/$ds; done; log "datasets read-only"
+release_service_ip; log "service IP released"
+note "$(hostname) is now STANDBY" "Demoted $(date '+%F %T')" normal
+log "=== DEMOTE $(hostname) done"

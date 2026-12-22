@@ -1,0 +1,119 @@
+// guardian: daemon + CLI for the Guardian Unraid plugin.
+//
+//	guardian daemon [-config FILE] [-data-dir DIR]   run the monitor (started by the plugin's rc script)
+//	guardian status                                  print the combined status JSON
+//	guardian poll-once -target ID                    poll one target once and print the normalised result
+//	guardian peer-api <caller>                       forced command for a paired peer's SSH key (v1 status)
+//	guardian pairing                                 print this server's pairing string
+//	guardian dr-run <id>                             detached DR action runner (started by the daemon)
+//	guardian dr-busy                                 exit 0 while a DR action holds the lock (plugin upgrade guard)
+//	guardian version
+package main
+
+import (
+	"context"
+	"encoding/json"
+	"flag"
+	"fmt"
+	"io"
+	"net"
+	"net/http"
+	"os"
+	"path/filepath"
+	"time"
+
+	"github.com/H0m3Lab/guardian/internal/config"
+	"github.com/H0m3Lab/guardian/internal/poller"
+)
+
+var version = "dev"
+
+const sockPath = "/var/run/guardian.sock"
+
+func defaultConfig() string { return filepath.Join(config.DefaultDir, config.DefaultFile) }
+
+func main() {
+	if len(os.Args) < 2 {
+		usage()
+	}
+	cmd, args := os.Args[1], os.Args[2:]
+	switch cmd {
+	case "daemon":
+		fs := flag.NewFlagSet("daemon", flag.ExitOnError)
+		cfgPath := fs.String("config", defaultConfig(), "config file")
+		dataOverride := fs.String("data-dir", "", "override data dir (rc script passes a RAM dir while the array stops)")
+		observeEvery := fs.Duration("observe-every", 5*time.Minute, "DR observer interval (tests use seconds)")
+		peerEvery := fs.Duration("peer-every", time.Minute, "peer pull interval")
+		_ = fs.Parse(args)
+		os.Exit(runDaemon(*cfgPath, *dataOverride, *observeEvery, *peerEvery))
+	case "status":
+		os.Exit(getSocket("/v1/status", os.Stdout))
+	case "pairing":
+		os.Exit(getSocket("/v1/pairing", os.Stdout))
+	case "poll-once":
+		fs := flag.NewFlagSet("poll-once", flag.ExitOnError)
+		cfgPath := fs.String("config", defaultConfig(), "config file")
+		target := fs.String("target", "", "target id")
+		_ = fs.Parse(args)
+		os.Exit(pollOnce(*cfgPath, *target))
+	case "peer-api":
+		os.Exit(peerAPI(defaultConfig(), args, os.Getenv("SSH_ORIGINAL_COMMAND"), os.Stdout))
+	case "dr-run":
+		os.Exit(drRun(defaultConfig(), args))
+	case "run":
+		os.Exit(schedRun(defaultConfig(), args))
+	case "schedule-restore":
+		os.Exit(scheduleRestoreCLI(defaultConfig()))
+	case "dr-busy":
+		os.Exit(drBusy(defaultConfig()))
+	case "unpair-all":
+		os.Exit(unpairAll(defaultConfig()))
+	case "version":
+		fmt.Println(version)
+	default:
+		usage()
+	}
+}
+
+func usage() {
+	fmt.Fprintln(os.Stderr, "usage: guardian daemon|status|pairing|poll-once -target ID|peer-api <caller>|run <job>|dr-run <id>|dr-busy|schedule-restore|unpair-all|version")
+	os.Exit(2)
+}
+
+func socketClient(timeout time.Duration) *http.Client {
+	return &http.Client{Timeout: timeout, Transport: &http.Transport{
+		DialContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
+			return (&net.Dialer{}).DialContext(ctx, "unix", sockPath)
+		}}}
+}
+
+func getSocket(path string, out io.Writer) int {
+	resp, err := socketClient(10 * time.Second).Get("http://guardian" + path)
+	if err != nil {
+		fmt.Fprintln(os.Stderr, "daemon not reachable:", err)
+		return 1
+	}
+	defer resp.Body.Close()
+	_, _ = io.Copy(out, resp.Body)
+	return 0
+}
+
+func pollOnce(cfgPath, target string) int {
+	cfg, err := config.Load(cfgPath)
+	if err != nil {
+		fmt.Fprintln(os.Stderr, "config:", err)
+		return 1
+	}
+	p := poller.New(cfg, filepath.Dir(cfgPath), nil)
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Minute)
+	defer cancel()
+	ts, err := p.PollOnce(ctx, target)
+	enc := json.NewEncoder(os.Stdout)
+	enc.SetIndent("", " ")
+	_ = enc.Encode(ts)
+	if err != nil {
+		fmt.Fprintln(os.Stderr, "poll failed:", err)
+		return 1
+	}
+	return 0
+}

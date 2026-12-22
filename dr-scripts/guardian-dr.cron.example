@@ -1,0 +1,6 @@
+# Guardian DR schedule: copy to /boot/config/plugins/dynamix/guardian-dr.cron on BOTH servers, then run update_cron.
+# The scripts exit unless this server's role fits. Guardian can run this schedule itself (DR page, schedule switch).
+*/15 * * * * /mnt/tank/dr-scripts/replicate.sh frequent > /dev/null 2>&1
+45 1 * * * /mnt/tank/dr-scripts/replicate.sh nightly > /dev/null 2>&1
+5 * * * * /mnt/tank/dr-scripts/sync-config.sh > /dev/null 2>&1
+0 7 * * * /mnt/tank/dr-scripts/standby-check.sh > /dev/null 2>&1

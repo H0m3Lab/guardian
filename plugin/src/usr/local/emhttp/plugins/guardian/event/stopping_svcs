@@ -1,0 +1,3 @@
+#!/bin/bash
+# Array is stopping: keep running (hardware monitoring must survive) but release the pool.
+/etc/rc.d/rc.guardian restart ram >/dev/null 2>&1

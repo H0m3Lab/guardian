@@ -1,0 +1,8 @@
+Menu="Guardian:5"
+Title="Settings"
+Tag="gear"
+Markdown="false"
+---
+<link type="text/css" rel="stylesheet" href="<?autov('/plugins/guardian/css/guardian.css')?>">
+<div id="ug-settings" class="ug" data-view="settings"><p class="ug-muted">Loading…</p></div>
+<script src="<?autov('/plugins/guardian/js/guardian.js')?>"></script>

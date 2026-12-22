@@ -1,0 +1,84 @@
+<?xml version='1.0' standalone='yes'?>
+<!DOCTYPE PLUGIN [
+<!ENTITY name      "guardian">
+<!ENTITY author    "H0m3Lab">
+<!ENTITY version   "@VERSION@">
+<!ENTITY pkg       "guardian-@VERSION@-x86_64-1.txz">
+<!ENTITY md5       "@MD5@">
+<!ENTITY sha256    "@SHA256@">
+<!ENTITY plgdir    "/boot/config/plugins/&name;">
+]>
+<PLUGIN name="&name;" author="&author;" version="&version;"@PLUGINURL@ min="7.0.0" icon="guardian.png" launch="Guardian">
+
+<CHANGES>
+###@VERSION@
+- @CHANGES@
+</CHANGES>
+
+<!--
+Guardian for Unraid: hardware health, peer view, replication observer and manual DR for Unraid servers.
+Unraid® is a registered trademark of Lime Technology, Inc. This application is not affiliated with, endorsed, or
+sponsored by Lime Technology, Inc.
+-->
+
+<!-- never install next to an older build of this plugin that was named differently: both would run the DR schedule -->
+<FILE Run="/bin/bash">
+<INLINE>
+if [ -f /boot/config/plugins/unraidguard.plg ]; then
+  echo "Guardian: an older build of this plugin (unraidguard) is installed. Remove it first (it restores your DR schedule), then install Guardian."
+  exit 1
+fi
+exit 0
+</INLINE>
+</FILE>
+
+<!-- never upgrade in the middle of a DR action (promote/demote/drill hold the DR lock) -->
+<FILE Run="/bin/bash">
+<INLINE>
+if [ -x /usr/local/sbin/guardian ] &amp;&amp; /usr/local/sbin/guardian dr-busy; then
+  echo "Guardian: a DR action is running; try the update again when it has finished."
+  exit 1
+fi
+exit 0
+</INLINE>
+</FILE>
+
+<!-- package: kept on the flash so it reinstalls at every boot (Unraid runs from RAM) -->
+<FILE Name="&plgdir;/&pkg;" Run="upgradepkg --install-new">@URL@
+<MD5>&md5;</MD5>
+<SHA256>&sha256;</SHA256>
+</FILE>
+
+<FILE Run="/bin/bash">
+<INLINE>
+# remove older packages from the flash, keep this one
+find &plgdir; -maxdepth 1 -name 'guardian-*.txz' ! -name '&pkg;' -delete
+chmod 755 /etc/rc.d/rc.guardian /usr/local/sbin/guardian /usr/local/emhttp/plugins/&name;/event/* 2>/dev/null
+/etc/rc.d/rc.guardian restart auto
+if grep -qs "Managed by Guardian" /boot/config/plugins/*/*.cron; then
+  echo "Guardian &version; installed. Hardware monitoring is read-only. The DR schedule is run by Guardian (switch it off on the DR page)."
+else
+  echo "Guardian &version; installed. Hardware monitoring is read-only; your DR scripts and schedules are untouched."
+fi
+</INLINE>
+</FILE>
+
+<FILE Run="/bin/bash" Method="remove">
+<INLINE>
+if [ -x /usr/local/sbin/guardian ] &amp;&amp; /usr/local/sbin/guardian dr-busy; then
+  echo "Guardian: a DR action is running; remove the plugin when it has finished. Nothing was changed."
+  exit 1
+fi
+/etc/rc.d/rc.guardian stop
+# if Guardian runs the DR schedule, write the original schedule file back first (M3b)
+/usr/local/sbin/guardian schedule-restore || echo "Guardian: the original DR schedule could not be restored; its lines still run the scripts themselves without Guardian. The original is in &plgdir;/schedule-original.cron.bak"
+# take back only Guardian's own SSH lines (all other authorized_keys lines stay byte-identical)
+if /usr/local/sbin/guardian unpair-all; then ssh_note="Its peer SSH lines were removed."
+else ssh_note="WARNING: its peer SSH lines could NOT be removed. Delete the lines that end in guardian-peer:NAME yourself, in /root/.ssh/authorized_keys and /boot/config/ssh/root/authorized_keys."; fi
+removepkg &name;-&version;-x86_64-1 2>/dev/null || removepkg &name; 2>/dev/null
+rm -f &plgdir;/guardian-*.txz
+echo "Guardian removed. Settings, saved versions and credential files stay in &plgdir; (delete them yourself if you no longer need them). $ssh_note"
+</INLINE>
+</FILE>
+
+</PLUGIN>

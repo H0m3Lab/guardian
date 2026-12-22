@@ -1,0 +1,20 @@
+{
+  "name": "Guardian for Unraid",
+  "slug": "guardian",
+  "tagline": "Monitor. Protect. Recover. Hardware health and a warm standby for Unraid servers.",
+  "description": "A native Unraid plugin that shows hardware health from the BMC, links servers into one view, watches ZFS replication to a standby server and runs manual, checked failover. Hardware access is read-only; failover is never automatic.",
+  "status": "beta",
+  "features": [
+    "Read-only hardware health from Redfish or IPMI BMCs, with freshness on every reading",
+    "Paired servers share one combined view; each server edits only its own settings",
+    "Replication observer and daily drift check for a primary/standby pair",
+    "Manual promote and demote with previews, typed confirmation and a cluster lock",
+    "Generic DR scripts that refuse to run on missing or example settings"
+  ],
+  "stack": ["Go", "PHP", "Bash", "Unraid plugin"],
+  "repository": "https://github.com/H0m3Lab/guardian",
+  "documentation": "https://github.com/H0m3Lab/guardian#readme",
+  "changelog": "https://github.com/H0m3Lab/guardian/blob/main/CHANGELOG.md",
+  "license": "MIT",
+  "screenshots": []
+}

@@ -1,0 +1,28 @@
+# Guardian DR settings: copy to /boot/config/guardian/dr.conf on BOTH servers (same file) and fill in every value.
+# Read line by line, never executed. The DR scripts refuse to run while a value is missing, malformed or still an
+# example below (192.0.2.x addresses, pool "tank").
+
+# ZFS pool that holds the replicated datasets (the same pool name on both servers)
+POOL="tank"
+# datasets replicated every 15 minutes, and nightly (names under POOL, space separated)
+FREQ_DS="appdata projects backups vms"
+NIGHT_DS="isos"
+# floating service IP: clients and port forwards use this address; it follows the primary
+SERVICE_IP="192.0.2.10"
+PREFIX="24"
+# LAN interface the service IP is added to
+LANIF="br0"
+# SSH key the two servers use for each other (root, key-only; see the DR setup guide for the restricted entry)
+SSHKEY="/root/.ssh/id_ed25519_standby"
+# optional: fixed cipher for the replication link (e.g. aes128-gcm@openssh.com on a fast direct cable)
+SSH_CIPHER=""
+# Docker Compose apps, in start order (each in PROJECTS/<app> with a compose file); stopped in reverse order
+APPS="proxy database web"
+# optional, defaults shown
+#PROJECTS="/mnt/tank/projects"
+#OUT="/mnt/tank/backups/standby"
+#LOGDIR="/mnt/tank/backups/logs"
+# optional: containers allowed to run on the standby (names or name*, data outside replicated datasets)
+STANDBY_CONTAINERS=""
+# optional: extra script run by promote.sh after the apps are started (absolute path)
+PROMOTE_HOOK=""

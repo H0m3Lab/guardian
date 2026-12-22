@@ -1,0 +1,3 @@
+#!/bin/bash
+# Pool is mounted: restart so history moves from RAM to the configured data dir.
+/etc/rc.d/rc.guardian restart >/dev/null 2>&1 &

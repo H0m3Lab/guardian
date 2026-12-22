@@ -1,0 +1,8 @@
+Menu="Guardian:1"
+Title="Overview"
+Tag="shield"
+Markdown="false"
+---
+<link type="text/css" rel="stylesheet" href="<?autov('/plugins/guardian/css/guardian.css')?>">
+<div id="ug-overview" class="ug" data-view="overview"><p class="ug-muted">Loading…</p></div>
+<script src="<?autov('/plugins/guardian/js/guardian.js')?>"></script>

@@ -1,0 +1,58 @@
+#!/bin/bash
+# Guardian daemon control.  rc.guardian start|stop|restart|status [ram|auto]
+#   ram  = history in RAM (array stopped / stopping: the pool is never held open)
+#   auto = ram unless the array is started (used at install/boot, before the pool is mounted)
+BIN=/usr/local/sbin/guardian
+CFG=/boot/config/plugins/guardian/config.json
+LOG=/var/log/guardian.log
+PID=/var/run/guardian.pid
+LOCK=/var/run/guardian.lock
+
+# serialise start/stop/restart (event hooks can fire close together)
+exec 9>$LOCK
+flock -w 30 9 || { echo "guardian: another start/stop is still running"; exit 1; }
+
+# a PID only counts if that process really is our binary (protects against PID reuse)
+running() {
+  [ -f $PID ] || return 1
+  local p; p=$(cat $PID 2>/dev/null)
+  [ -n "$p" ] && [ "$(readlink -f /proc/$p/exe 2>/dev/null)" = "$BIN" ]
+}
+
+array_started() { grep -qs '^mdState="STARTED"' /var/local/emhttp/var.ini; }
+
+start() {
+  running && { echo "guardian already running"; return 0; }
+  [ -f $CFG ] || { echo "guardian: no config at $CFG (see Settings > Guardian)"; return 0; }
+  [ -f $LOG ] && [ "$(stat -c %s $LOG)" -gt 2097152 ] && mv -f $LOG $LOG.1
+  local mode=$1 extra=()
+  [ "$mode" = auto ] && { array_started && mode="" || mode=ram; }
+  [ "$mode" = ram ] && extra=(-data-dir /var/lib/guardian)
+  cd /
+  setsid $BIN daemon -config $CFG "${extra[@]}" >>$LOG 2>&1 < /dev/null 9>&- &
+  echo $! > $PID
+  sleep 1
+  running && echo "guardian started${mode:+ (history in RAM)}" || { echo "guardian failed to start, see $LOG"; return 1; }
+}
+
+stop() {
+  if running; then
+    kill "$(cat $PID)" 2>/dev/null
+    for _ in $(seq 1 20); do running || break; sleep 0.5; done
+    running && kill -9 "$(cat $PID)" 2>/dev/null
+    echo "guardian stopped"
+  fi
+  rm -f $PID
+  # a daemon started outside this script (or with a lost pid file) must not keep the pool busy
+  pkill -x -f "$BIN daemon.*" 2>/dev/null
+  pkill -f "^ssh: /var/run/ugssh/" 2>/dev/null   # peer-link ssh masters (process title of a running master)
+  return 0
+}
+
+case "$1" in
+  start)   start "$2" ;;
+  stop)    stop ;;
+  restart) stop; start "$2" ;;
+  status)  running && echo "running (pid $(cat $PID))" || { echo "stopped"; exit 1; } ;;
+  *) echo "usage: $0 start|stop|restart|status [ram|auto]"; exit 2 ;;
+esac

@@ -1,0 +1,18 @@
+{
+ "schema": 2,
+ "this_server": "primary",
+ "addresses": ["192.0.2.1"],
+ "web_url": "http://192.0.2.1",
+ "data_dir": "/mnt/tank/guardian",
+ "targets": [
+  { "id": "primary-host", "server": "primary", "type": "host" },
+  { "id": "standby-idrac", "server": "standby", "type": "redfish", "profile": "idrac8", "url": "https://192.0.2.12", "credential": "standby-idrac" },
+  { "id": "media-bmc", "server": "media", "type": "ipmi-lan", "host": "192.0.2.13", "cipher": 3, "credential": "media-bmc" }
+ ],
+ "peers": [],
+ "intervals": { "sensors_s": 300, "events_s": 900, "inventory_s": 86400 },
+ "stale_factor": 3,
+ "stackbrief": { "enabled": false },
+ "backup": { "keep_versions": 20 },
+ "dr": { "enabled": false }
+}
