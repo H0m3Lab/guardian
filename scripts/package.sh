@@ -19,7 +19,7 @@ docker run --rm -v "$PWD:/src" -w /src -e CGO_ENABLED=0 -e V="$V" -e NOTE="$NOTE
   -e HOST_UID="$(id -u)" -e HOST_GID="$(id -g)" "$GO_IMAGE" bash -ec '
   command -v xz >/dev/null || { apt-get update -qq && apt-get install -y -qq xz-utils >/dev/null; }
   out=dist/$V
-  go build -trimpath -ldflags "-s -w -X main.version=$V" -o $out/guardian ./cmd/guardian
+  go build -buildvcs=false -trimpath -ldflags "-s -w -X main.version=$V" -o $out/guardian ./cmd/guardian
   st=$(mktemp -d); cp -a plugin/src/. $st/
   mkdir -p $st/usr/local/sbin && cp $out/guardian $st/usr/local/sbin/guardian
   cp plugin/config.example.json $st/usr/local/emhttp/plugins/guardian/config.example.json
