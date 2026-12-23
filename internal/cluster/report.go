@@ -1,3 +1,7 @@
+// report.go: the report one instance gives its peers, and the checks on a report that comes in.
+// Public and Report are used by the daemon and peer-api (cmd/guardian); DecodeReport by puller.go. Works in memory
+// only. Untrusted: everything a peer sends.
+
 // Package cluster builds what one instance tells its peers (its own report) and the combined view every instance
 // shows: all servers, every reading labelled with the server that collected it and how current it is.
 package cluster
@@ -18,6 +22,9 @@ import (
 	"github.com/H0m3Lab/guardian/internal/model"
 )
 
+// --- What a peer may see ---
+
+// ReportSchema is the report format this version writes and reads.
 const ReportSchema = 1
 
 // PublicTarget is a target as other instances may see it: no credential, no credential name.
@@ -75,6 +82,7 @@ type Report struct {
 }
 
 // Public turns a config into what peers may see. Credential presence comes from credInfo.
+// Neither credentials nor their names are copied, only whether one is set (untested).
 func Public(c *config.Config, credSet func(name string) bool, restoredFrom string) PublicConfig {
 	pc := PublicConfig{Addresses: c.Addresses, WebURL: c.WebURL, Intervals: c.Intervals, StaleFactor: c.StaleFactor,
 		StackbriefEnabled: c.Stackbrief.Enabled, DREnabled: c.DR.Enabled, KeepVersions: c.Backup.KeepVersions,
@@ -97,11 +105,17 @@ func Public(c *config.Config, credSet func(name string) bool, restoredFrom strin
 	return pc
 }
 
+// --- Reading a peer's report: nothing in it is trusted ---
+
+// ErrNewer: the peer is fine, but this server is too old to read its report.
 var ErrNewer = errors.New("peer runs a newer Guardian (report schema not understood); update this server")
 
 // DecodeReport parses and validates a peer's report. Everything in it is untrusted: names must be valid ids,
 // every free-text string is stripped of control characters and capped.
+// Proven: cluster_test.go TestDecodeReportRejectsAndCleans, TestReportWithBadLinkOrPatternIsCleaned.
 func DecodeReport(b []byte, wantServer string) (*Report, error) {
+	// The format number first: a newer report may have fields this version does not know, and should say "update",
+	// not "invalid".
 	var probe struct {
 		Schema int `json:"schema"`
 	}
@@ -120,9 +134,13 @@ func DecodeReport(b []byte, wantServer string) (*Report, error) {
 	if err := dec.Decode(&r); err != nil {
 		return nil, fmt.Errorf("invalid report: %v", clip(err.Error(), 100))
 	}
+	// Stops the wrong server from answering, e.g. after its address moved. Proven: cluster_test.go
+	// TestDecodeReportRejectsAndCleans.
 	if r.Server != wantServer {
 		return nil, fmt.Errorf("the address answered as %q, expected %q", clip(r.Server, 64), wantServer)
 	}
+	// A server may report only what it measured itself, and every name must be a plain id. Stops it from speaking for
+	// another server or hiding page code in a name. Proven: cluster_test.go TestDecodeReportRejectsAndCleans.
 	check := []string{r.Server}
 	for _, t := range r.Targets {
 		check = append(check, t.TargetID, t.PolledBy)
@@ -152,6 +170,8 @@ func DecodeReport(b []byte, wantServer string) (*Report, error) {
 	if r.Config.WebURL != "" && !config.ValidWebURL(r.Config.WebURL) {
 		r.Config.WebURL = "" // never a link the page would show
 	}
+	// These patterns excuse containers on the standby, so malformed ones are dropped. Proven: cluster_test.go
+	// TestReportWithBadLinkOrPatternIsCleaned.
 	if r.DR != nil {
 		ok := []string{}
 		for _, g := range r.DR.AllowStandbyContainers {
@@ -164,6 +184,9 @@ func DecodeReport(b []byte, wantServer string) (*Report, error) {
 	return &r, nil
 }
 
+// --- Cleaning text ---
+
+// maxText is the most characters kept of one text.
 const maxText = 512
 
 // sanitize walks every string in v: control characters removed, invalid UTF-8 replaced, length capped.
@@ -208,6 +231,8 @@ func sanitize(v reflect.Value) {
 	}
 }
 
+// cleanText also removes the Unicode line and paragraph separators. HTML stays as it is: escaping is the page's job.
+// Proven: cluster_test.go TestDecodeReportRejectsAndCleans.
 func cleanText(s string) string {
 	if !utf8.ValidString(s) {
 		s = strings.ToValidUTF8(s, "?")
@@ -224,6 +249,7 @@ func cleanText(s string) string {
 	return s
 }
 
+// clip shortens untrusted text for an error message.
 func clip(s string, n int) string {
 	s = cleanText(s)
 	if len(s) > n {

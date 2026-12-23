@@ -1,3 +1,8 @@
+// store.go: the script checks before a DR action, the one-time previews, the action history and the evidence verdict.
+// Called by the daemon, the DR runner and the scheduled jobs (cmd/guardian). Reads the DR scripts and dr.conf;
+// appends to the history file on the flash. Untrusted: the nonce and the typed words from the page, and the scripts
+// folder until it is checked.
+
 package dr
 
 import (
@@ -17,11 +22,12 @@ import (
 	"time"
 )
 
-// ---- scripts ----
+// --- Scripts: only files that root alone can change are run as root ---
 
 // ScriptNames are hashed and compared between the pair members before any action.
 var ScriptNames = []string{"promote.sh", "demote.sh", "standby-verify.sh", "standby-lib.sh", "replicate.sh", "sync-config.sh"}
 
+// sourceRE finds a line that loads standby-lib.sh by a fixed path (older script sets).
 var sourceRE = regexp.MustCompile(`(?m)^\s*\.\s+(\S+/standby-lib\.sh)\s*$`)
 
 // selfSourceRE is the generic scripts' form: load standby-lib.sh from the script's own folder. Guardian runs the
@@ -32,6 +38,7 @@ var selfSourceRE = regexp.MustCompile(`(?m)^\. "\$\(cd "\$\(dirname "\$0"\)" && 
 // not writable by group or others; and the action scripts source standby-lib.sh from this same dir: either their own
 // folder (generic scripts) or a hard-coded path equal to dir (older script sets: a different scripts_dir would hash
 // files that are not the ones executed). Returns the hashes.
+// Proven: store_test.go TestCheckScripts, TestCheckScriptsSelfSource, TestCheckScriptUnsafe.
 func CheckScripts(dir string) (map[string]string, error) {
 	if dir == "" || !filepath.IsAbs(dir) {
 		return nil, errors.New("scripts folder not set")
@@ -65,6 +72,8 @@ func CheckScripts(dir string) (map[string]string, error) {
 }
 
 // rootOnly: p is a real file (or folder), owned by root, that nobody else can write.
+// Stops another user from getting a changed script run as root. The folders above p are not checked. Proven:
+// store_test.go TestCheckScriptUnsafe.
 func rootOnly(p string, dir bool) error {
 	fi, err := os.Lstat(p)
 	if err != nil {
@@ -87,6 +96,7 @@ func rootOnly(p string, dir bool) error {
 
 // CheckScript is the check for one scheduled script: it, standby-lib.sh and their folder can be changed only by root.
 // A script that is not there is reported as ErrNoScript (the cron line then tries it itself, as without Guardian).
+// Proven: store_test.go TestCheckScriptUnsafe.
 func CheckScript(dir, name string) error {
 	if _, err := os.Lstat(filepath.Join(dir, name)); os.IsNotExist(err) {
 		return ErrNoScript
@@ -102,9 +112,11 @@ func CheckScript(dir, name string) error {
 	return nil
 }
 
+// ErrNoScript: the scheduled script is not in the scripts folder.
 var ErrNoScript = errors.New("script missing")
 
 // SettingsHash is the hash of the DR settings file, so a change between preview and start is noticed ("" = no file).
+// Proven: store_test.go TestSettingsHashSeesAChange (the hash changes; drStart in cmd/guardian compares it).
 func SettingsHash(drDir string) string {
 	b, err := os.ReadFile(filepath.Join(drDir, "dr.conf"))
 	if err != nil {
@@ -114,7 +126,7 @@ func SettingsHash(drDir string) string {
 	return hex.EncodeToString(s[:])
 }
 
-// ---- ids + nonces ----
+// --- Ids and previews: every start needs a preview the admin has seen ---
 
 // NewID returns a random action id like "a-1f2e3d4c5b6a" (crypto/rand; never taken from a request).
 func NewID(prefix string) string {
@@ -137,6 +149,7 @@ type Prepared struct {
 	Expires  time.Time         `json:"expires"`
 }
 
+// NonceTTL is how long a preview can be started; maxPrepared is how many previews are kept at once.
 const NonceTTL = 2 * time.Minute
 const maxPrepared = 32
 
@@ -146,6 +159,8 @@ type Nonces struct {
 	m  map[string]Prepared
 }
 
+// Put stores a preview and gives it a random nonce and an end time. Proven (long nonce, limited number):
+// store_test.go TestPreparedPreviewsAreCappedAndLong.
 func (n *Nonces) Put(p Prepared, now time.Time) Prepared {
 	n.mu.Lock()
 	defer n.mu.Unlock()
@@ -177,6 +192,7 @@ func (n *Nonces) Put(p Prepared, now time.Time) Prepared {
 }
 
 // Take returns and removes the prepared action (single use). A second tab with the same nonce gets nothing.
+// Stops the same confirmation from starting an action twice. Proven: store_test.go TestNoncesSingleUse.
 func (n *Nonces) Take(nonce string, now time.Time) (Prepared, bool) {
 	n.mu.Lock()
 	defer n.mu.Unlock()
@@ -189,6 +205,8 @@ func (n *Nonces) Take(nonce string, now time.Time) (Prepared, bool) {
 }
 
 // CheckTokens compares what the admin typed with what the decision asked for.
+// Every word must match exactly, capitals included (spaces around it do not matter), with no extra fields. Proven:
+// store_test.go TestCheckTokens.
 func CheckTokens(want []Token, typed map[string]string) error {
 	if len(typed) > len(want) {
 		return errors.New("unexpected confirmation fields")
@@ -201,7 +219,7 @@ func CheckTokens(want []Token, typed map[string]string) error {
 	return nil
 }
 
-// ---- history ----
+// --- History: what ran and how it ended ---
 
 // Record is one line of the action history on the flash (append-only, never pruned).
 type Record struct {
@@ -229,6 +247,8 @@ type Record struct {
 // History is the append-only JSON-lines file of action records.
 type History struct{ Path string }
 
+// Append adds one record and waits until it is on the flash. The runner writes the "started" record before the script
+// runs, and runs nothing when that fails.
 func (h History) Append(r Record) error {
 	if err := os.MkdirAll(filepath.Dir(h.Path), 0o700); err != nil {
 		return err
@@ -249,7 +269,8 @@ func (h History) Append(r Record) error {
 	return f.Close()
 }
 
-// All reads every record (oldest first). Damaged lines are skipped.
+// All reads every record (oldest first). Damaged lines are skipped, e.g. one cut off by a power cut. Proven:
+// store_test.go TestHistoryRuns. A line over 4 MiB ends the reading with an error.
 func (h History) All() ([]Record, error) {
 	f, err := os.Open(h.Path)
 	if os.IsNotExist(err) {
@@ -279,6 +300,8 @@ type Run struct {
 }
 
 // Runs folds the history into runs, newest first. alive tells whether a started run's runner still lives.
+// A run whose runner is gone without a "finished" record is "outcome-unknown": nobody knows how it ended. Proven:
+// store_test.go TestHistoryRuns.
 func Runs(recs []Record, alive func(pid int, start uint64) bool) []Run {
 	idx := map[string]int{}
 	var runs []Run
@@ -315,6 +338,7 @@ func Runs(recs []Record, alive func(pid int, start uint64) bool) []Run {
 }
 
 // LastDryRuns returns the newest finished dry run per mode, for the rules.
+// A dry run without an exit code is left out, so an interrupted one never allows a promote (untested).
 func LastDryRuns(runs []Run, server string) map[string]DryRunResult {
 	out := map[string]DryRunResult{}
 	for _, r := range runs { // newest first
@@ -331,7 +355,7 @@ func LastDryRuns(runs []Run, server string) map[string]DryRunResult {
 	return out
 }
 
-// ---- evidence ----
+// --- Evidence: is the other server really off? ---
 
 // Check is one evidence line, e.g. {"Direct link ping 192.0.2.1", "answers"}.
 type Check struct {
@@ -351,6 +375,9 @@ type Evidence struct {
 }
 
 // Judge turns the checks and the BMC reading into a verdict with a plain-English explanation.
+// "Off" counts only when nothing answers; when something does, the verdict is a conflict, which blocks force. Proven:
+// store_test.go TestJudge. The caller passes "off" only from a BMC it can trust (provenBMC in
+// cmd/guardian/drdaemon.go).
 func Judge(e *Evidence) {
 	answers := false
 	for _, c := range e.Checks {

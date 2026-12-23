@@ -1,6 +1,9 @@
 // Package ipmi reads hardware status over IPMI, in-band (/dev/ipmi0) or over the LAN (lanplus).
 // Read-only by construction: the underlying client is never exposed; this file is the only place
 // that calls it, and allowlist_test.go fails the build if any other client method is used here.
+//
+// Called by internal/poller only. Everything a BMC sends (sensor names, event texts, numbers) is untrusted: it is
+// passed on as plain data and escaped by the pages.
 package ipmi
 
 import (
@@ -33,12 +36,16 @@ type reader interface {
 	Close(ctx context.Context) error
 }
 
+// Conn is one open IPMI session. src is the target id, written on every item it produces.
 type Conn struct {
 	c   reader
 	src string
 }
 
+// --- Connect --------------------------------------------------------------------------------------------------
+
 // ensureDevice loads ipmi_devintf once, only when /dev/ipmi0 is missing.
+// A failure is ignored here: the connect that follows reports the real problem.
 func ensureDevice(ctx context.Context) {
 	if _, err := os.Stat("/dev/ipmi0"); err == nil {
 		return
@@ -61,6 +68,7 @@ func OpenLocal(ctx context.Context, src string) (*Conn, error) {
 }
 
 // OpenLAN connects with lanplus at USER privilege (enough to read; never asks for more).
+// So even an admin account entered by mistake is used with read rights only (untested).
 func OpenLAN(ctx context.Context, host string, port, cipher int, user, pass, src string) (*Conn, error) {
 	c, err := ipmiclient.NewClient(host, port, user, pass)
 	if err != nil {
@@ -72,20 +80,29 @@ func OpenLAN(ctx context.Context, host string, port, cipher int, user, pass, src
 		WithTimeout(15 * time.Second).
 		WithRetry(1)
 	if err := c.Connect(ctx); err != nil {
+		// this text reaches the log and the pages: the password must not be in it.
+		// Proven for the helper: internal/redact/redact_test.go TestErrHidesSecretKeepsChain
 		return nil, scrub(fmt.Errorf("ipmi lan %s: %w", host, err), pass)
 	}
 	return &Conn{c: c, src: src}, nil
 }
 
+// scrub removes the password from an error text.
 func scrub(err error, secret string) error { return redact.Err(err, secret) }
 
+// Close ends the session. A failed close is ignored: the readings are already in.
 func (k *Conn) Close(ctx context.Context) { _ = k.c.Close(ctx) }
 
 func f64(v float64) *float64 { return &v }
 
+// --- Sensors --------------------------------------------------------------------------------------------------
+
+// badWords mark an active event of a discrete (on/off) sensor as a problem. Compared in lower case.
 var badWords = []string{"fail", "fault", "error", "critical", "lost", "uncorrectable", "predictive", "degraded", "removed", "absent", "non-recoverable", "asserted: low"}
 
 // Sensors reads all SDR sensors and normalises them.
+// Also returns the sensor names by number, which Events needs for readable messages. Sensors that are not present,
+// switched off or without a valid reading are left out.
 func (k *Conn) Sensors(ctx context.Context, now time.Time) ([]model.Item, map[uint8]string, error) {
 	ss, err := k.c.GetSensors(ctx)
 	if err != nil {
@@ -101,6 +118,7 @@ func (k *Conn) Sensors(ctx context.Context, now time.Time) ([]model.Item, map[ui
 		if s.IsThreshold() {
 			unit := s.SensorUnit.String()
 			it := model.Item{Kind: kindOf(unit, s.Name), Name: s.Name, Value: f64(s.Value), Unit: shortUnit(unit), Observed: now, Source: k.src}
+			// the BMC compares the reading with its own limits; its verdict is used as is
 			switch types.SensorThresholdStatus(s.Threshold.ThresholdStatus) {
 			case types.SensorThresholdStatus_OK:
 				it.State = model.OK
@@ -111,6 +129,7 @@ func (k *Conn) Sensors(ctx context.Context, now time.Time) ([]model.Item, map[ui
 			default:
 				it.State = model.OK
 			}
+			// the limits are only shown next to the reading; 0 is treated as "not set"
 			if v := s.Threshold.UCR; v != 0 && s.IsThresholdReadable(types.SensorThresholdType_UCR) {
 				it.CritHigh = f64(v)
 			}
@@ -145,6 +164,7 @@ func (k *Conn) Sensors(ctx context.Context, now time.Time) ([]model.Item, map[ui
 	return items, names, nil
 }
 
+// kindOf maps the unit of a threshold sensor to the item kind the pages group by.
 func kindOf(unit, name string) string {
 	u := strings.ToLower(unit)
 	switch {
@@ -162,6 +182,7 @@ func kindOf(unit, name string) string {
 	return "sensor"
 }
 
+// shortUnit turns the long IPMI unit name into the short one shown on the pages; unknown units stay as they are.
 func shortUnit(u string) string {
 	l := strings.ToLower(u)
 	switch {
@@ -179,6 +200,7 @@ func shortUnit(u string) string {
 	return u
 }
 
+// discreteKind guesses the item kind of a discrete sensor from its name and type.
 func discreteKind(name, typ string) string {
 	l := strings.ToLower(name + " " + typ)
 	switch {
@@ -194,6 +216,8 @@ func discreteKind(name, typ string) string {
 	return "sensor"
 }
 
+// --- Power ----------------------------------------------------------------------------------------------------
+
 // Power reads DCMI power (watts). ok=false when the BMC does not support DCMI.
 func (k *Conn) Power(ctx context.Context) (float64, bool) {
 	r, err := k.c.GetDCMIPowerReading(ctx)
@@ -204,6 +228,7 @@ func (k *Conn) Power(ctx context.Context) (float64, bool) {
 }
 
 // PowerOn reads chassis power state.
+// It adds one critical item when the chassis reports a power fault. The poller fills in that item's time.
 func (k *Conn) PowerOn(ctx context.Context) (*bool, []model.Item, error) {
 	r, err := k.c.GetChassisStatus(ctx)
 	if err != nil {
@@ -217,7 +242,11 @@ func (k *Conn) PowerOn(ctx context.Context) (*bool, []model.Item, error) {
 	return &on, items, nil
 }
 
+// --- Event log ------------------------------------------------------------------------------------------------
+
 // Events reads SEL entries starting at fromID (0 = all), returns them newest first plus the last record id.
+// The int is the number of entries in the whole log. An empty log gives last id 0, so the next read starts at the
+// beginning. On an error the given fromID comes back unchanged.
 func (k *Conn) Events(ctx context.Context, fromID uint16, names map[uint8]string) ([]model.Event, uint16, int, error) {
 	info, err := k.c.GetSELInfo(ctx)
 	if err != nil {
@@ -241,6 +270,7 @@ func (k *Conn) Events(ctx context.Context, fromID uint16, names map[uint8]string
 		ev := model.Event{ID: fmt.Sprintf("%04x", r.RecordID), Severity: "info", Source: k.src}
 		if r.Standard != nil {
 			ev.Time = r.Standard.Timestamp
+			// sensor number not in the list just read: fall back to the sensor type
 			n := names[uint8(r.Standard.SensorNumber)]
 			if n == "" {
 				n = r.Standard.SensorType.String()
@@ -260,6 +290,7 @@ func (k *Conn) Events(ctx context.Context, fromID uint16, names map[uint8]string
 	return out, last, total, nil
 }
 
+// severity maps the BMC's words to critical, warning, ok or info. Unknown words become info.
 func severity(s string) string {
 	l := strings.ToLower(s)
 	switch {

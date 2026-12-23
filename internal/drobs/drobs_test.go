@@ -1,3 +1,7 @@
+// drobs_test.go: tests the DR observer: reading settings, cron lines and the check log, collecting facts, and the
+// replication verdicts.
+// Uses a made-up server in temp folders and a fake command runner; no real zfs, zpool or docker is needed.
+
 package drobs
 
 import (
@@ -11,8 +15,11 @@ import (
 	"time"
 )
 
+// --- Reading the scripts' settings, schedule and log ---
+
 var t0 = time.Date(2026, 11, 25, 12, 0, 0, 0, time.UTC)
 
+// libFixture is a standby-lib.sh of an older script set, with its settings as plain assignments.
 const libFixture = `#!/bin/bash
 HL=/boot/config/guardian
 ROLE_FILE=$HL/role                 # primary | standby | fenced
@@ -29,6 +36,7 @@ LOGDIR=/mnt/$POOL/backups/logs
 LANIF=br0
 `
 
+// Plain assignments are read; anything the shell would have to run is reported as not parsed.
 func TestParseLibSimpleAssignmentsOnly(t *testing.T) {
 	v, un := ParseLib(libFixture)
 	want := map[string]string{"POOL": "tank", "FREQ_DS": "appdata projects backups vms", "NIGHT_DS": "isos archives",
@@ -50,6 +58,7 @@ func TestParseLibSimpleAssignmentsOnly(t *testing.T) {
 	}
 }
 
+// Next and previous run times, a date that never comes, and a field that is not a number.
 func TestCronParseNextPrev(t *testing.T) {
 	jobs := ParseCron(`# DR
 */15 * * * * /mnt/tank/projects/standby/replicate.sh frequent > /dev/null 2>&1 && /x/push.sh repl-frequent
@@ -87,6 +96,7 @@ x 7 * * * /bad.sh
 	}
 }
 
+// Only the last run in the log counts, and it is complete only with its closing line.
 func TestParseCheckLogTakesLastRun(t *testing.T) {
 	log := `2026-11-24 07:00:01 === standby-check on srv-a, role primary
 2026-11-24 07:00:05 PROBLEM: peer only has a Trial license
@@ -125,6 +135,9 @@ func TestEveryStandbyCheckProblemHasACheck(t *testing.T) {
 	}
 }
 
+// --- A made-up server ---
+
+// fakeRunner answers allowed commands from fixtures and records every call.
 type fakeRunner struct {
 	calls []string
 	out   map[string]string
@@ -144,6 +157,7 @@ func (f *fakeRunner) Run(_ context.Context, name string, args ...string) ([]byte
 	return nil, fmt.Errorf("no fixture for %q", line)
 }
 
+// writeTree creates files (path → content) under root.
 func writeTree(t *testing.T, root string, files map[string]string) {
 	for p, c := range files {
 		full := filepath.Join(root, p)
@@ -154,6 +168,7 @@ func writeTree(t *testing.T, root string, files map[string]string) {
 	}
 }
 
+// standbyTree is the flash and pool of a healthy pair member with the given role.
 func standbyTree(root string, t *testing.T, role string) {
 	writeTree(t, root, map[string]string{
 		"/boot/config/guardian/role":                     role + "\n",
@@ -177,6 +192,8 @@ func standbyTree(root string, t *testing.T, role string) {
 	})
 }
 
+// fixtureRunner answers the zfs and zpool calls: one replicated snapshot of the given age and GUID, and the read-only
+// state.
 func fixtureRunner(snapAge time.Duration, guid, ro string) *fakeRunner {
 	return &fakeRunner{out: map[string]string{
 		"zpool list -H -o health,capacity tank":                 "ONLINE\t40%\n",
@@ -186,6 +203,9 @@ func fixtureRunner(snapAge time.Duration, guid, ro string) *fakeRunner {
 	}}
 }
 
+// --- Collecting facts ---
+
+// Collecting changes no file, runs only allowed commands, and leaves the pool alone while that is not allowed.
 func TestCollectIsReadOnlyAndSkipsPoolWhenNotAllowed(t *testing.T) {
 	root := t.TempDir()
 	standbyTree(root, t, "standby")
@@ -223,6 +243,7 @@ func TestCollectIsReadOnlyAndSkipsPoolWhenNotAllowed(t *testing.T) {
 	}
 }
 
+// treeHash changes when any file under root changes (name, size, time or content).
 func treeHash(t *testing.T, root string) string {
 	var b strings.Builder
 	filepath.Walk(root, func(p string, fi os.FileInfo, err error) error {
@@ -235,6 +256,9 @@ func treeHash(t *testing.T, root string) string {
 	return b.String()
 }
 
+// --- Verdicts ---
+
+// pairFacts collects the facts of a healthy primary and standby that trust each other's DR key.
 func pairFacts(t *testing.T, snapAge time.Duration, pGUID, sGUID, ro string) (*Facts, *Facts) {
 	pr, sr := t.TempDir(), t.TempDir()
 	standbyTree(pr, t, "primary")
@@ -249,6 +273,7 @@ func pairFacts(t *testing.T, snapAge time.Duration, pGUID, sGUID, ro string) (*F
 	return pf, sf
 }
 
+// checkState returns the state of one check, or "missing".
 func checkState(v PairView, id string) string {
 	for _, c := range v.Checks {
 		if c.ID == id {
@@ -258,6 +283,7 @@ func checkState(v PairView, id string) string {
 	return "missing"
 }
 
+// One healthy pair, then one thing wrong at a time.
 func TestComparePairVerdicts(t *testing.T) {
 	pf, sf := pairFacts(t, 10*time.Minute, "111", "111", "on")
 	p := Member{Server: "a", Facts: pf, Reachable: true, GeneratedAt: t0, FetchedAt: t0}
@@ -312,7 +338,7 @@ func TestComparePairVerdicts(t *testing.T) {
 	if checkState(v, "failing:frequent") != "critical" || checkState(v, "sync") != "warning" || checkState(v, "job:replicate frequent") != "warning" {
 		t.Fatalf("checks: %+v", v.Checks)
 	}
-	// pool not mounted on the standby: unknown, never ok and never stale data shown as current
+	// pool not mounted on the standby: critical, never ok and never old data shown as current
 	pf, sf = pairFacts(t, time.Minute, "1", "1", "on")
 	sf.PoolMounted, sf.Datasets = false, nil
 	v = ComparePair(Member{Server: "a", Facts: pf, Reachable: true}, Member{Server: "b", Facts: sf, Reachable: true}, nil, t0)
@@ -336,6 +362,7 @@ func TestComparePairVerdicts(t *testing.T) {
 	}
 }
 
+// The observer and standby-check.sh agree only when both name the same problems.
 func TestAgreementWithStandbyCheck(t *testing.T) {
 	pf, sf := pairFacts(t, time.Minute, "1", "1", "on")
 	sf.LicenseReal = false
@@ -371,6 +398,8 @@ func TestLibSecretsNeverLeaveTheServer(t *testing.T) {
 		t.Fatal("DR facts carry a secret from standby-lib.sh")
 	}
 }
+
+// --- When the comparison is skipped ---
 
 func TestAgreementOnlyRightAfterAStandbyCheckRun(t *testing.T) {
 	pf, sf := pairFacts(t, time.Minute, "1", "1", "on")

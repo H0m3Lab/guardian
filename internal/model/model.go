@@ -4,6 +4,8 @@ package model
 
 import "time"
 
+// --- States ---
+
 // State of one item or one server. Stale and unreachable are never "healthy".
 type State string
 
@@ -27,7 +29,10 @@ func Worst(a, b State) State {
 	return a
 }
 
+// --- Readings ---
+
 // Item is one reading: a fan, a temperature, a PSU, a DIMM summary, a controller...
+// The host collector also uses the kind "pool" for ZFS pools. The limits come from the hardware, when it gives them.
 type Item struct {
 	Kind     string    `json:"kind"`            // fan|temp|psu|power|memory|cpu|storage|disk|voltage|sensor|system|firmware|bios
 	Name     string    `json:"name"`            //
@@ -58,7 +63,10 @@ type PowerSample struct {
 	Watts float64   `json:"w"`
 }
 
+// --- Targets and servers ---
+
 // TargetStatus is the result of polling one hardware target (BMC/iDRAC/host).
+// LastAttempt and LastSuccess differ after a failed poll: the items are then still those of LastSuccess.
 type TargetStatus struct {
 	TargetID    string    `json:"target_id"`
 	Kind        string    `json:"kind"` // redfish|ipmi-local|ipmi-lan|host

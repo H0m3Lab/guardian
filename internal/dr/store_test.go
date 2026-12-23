@@ -1,3 +1,6 @@
+// store_test.go: tests the script checks, one-time previews, typed confirmation, action history and evidence verdict.
+// Works in temp folders. The ownership tests need root and are skipped without it.
+
 package dr
 
 import (
@@ -8,6 +11,7 @@ import (
 	"time"
 )
 
+// writeScripts fills dir with a small, valid set of DR scripts that load standby-lib.sh from dir.
 func writeScripts(t *testing.T, dir string) {
 	for _, n := range ScriptNames {
 		body := "#!/bin/bash\necho " + n + "\n"
@@ -20,6 +24,9 @@ func writeScripts(t *testing.T, dir string) {
 	}
 }
 
+// --- Script checks ---
+
+// Refused: a group-writable script, a library from another folder, a missing script, a relative folder.
 func TestCheckScripts(t *testing.T) {
 	if os.Getuid() != 0 {
 		t.Skip("ownership check needs root (the build container runs as root)")
@@ -49,6 +56,8 @@ func TestCheckScripts(t *testing.T) {
 		t.Fatal("relative dir")
 	}
 }
+
+// --- Previews and typed words ---
 
 func TestNoncesSingleUse(t *testing.T) {
 	var n Nonces
@@ -83,6 +92,9 @@ func TestCheckTokens(t *testing.T) {
 	}
 }
 
+// --- History and evidence ---
+
+// Four runs: finished, still running, runner gone, failed. A damaged line at the end must not hide them.
 func TestHistoryRuns(t *testing.T) {
 	h := History{Path: filepath.Join(t.TempDir(), "actions.jsonl")}
 	zero, one := 0, 1
@@ -114,6 +126,7 @@ func TestHistoryRuns(t *testing.T) {
 	}
 }
 
+// Every mix of "does something answer" and "what does the BMC say" gives the expected verdict.
 func TestJudge(t *testing.T) {
 	for _, c := range []struct {
 		checks []string
@@ -136,6 +149,8 @@ func TestJudge(t *testing.T) {
 		}
 	}
 }
+
+// --- More script checks ---
 
 // The generic scripts load standby-lib.sh from their own folder: accepted. A look-alike that could load it from
 // somewhere else (a variable, another command) is still refused.
@@ -164,6 +179,7 @@ func TestCheckScriptsSelfSource(t *testing.T) {
 	}
 }
 
+// One scheduled script: anything another user could change is refused, a missing script has its own error.
 func TestCheckScriptUnsafe(t *testing.T) {
 	if os.Getuid() != 0 {
 		t.Skip("ownership check needs root (the build container runs as root)")
@@ -193,6 +209,8 @@ func TestCheckScriptUnsafe(t *testing.T) {
 		t.Error("CheckScripts accepted a writable folder")
 	}
 }
+
+// --- Preview limits and settings hash ---
 
 func TestPreparedPreviewsAreCappedAndLong(t *testing.T) {
 	var n Nonces

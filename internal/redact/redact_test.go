@@ -1,3 +1,5 @@
+// Test for Err: the secret is gone from the text, and errors.Is still works.
+
 package redact
 
 import (

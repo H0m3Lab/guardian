@@ -1,3 +1,5 @@
 #!/bin/bash
 # Array is stopping: keep running (hardware monitoring must survive) but release the pool.
+# Unraid runs this file by its name (event "stopping_svcs"). Not in the background: the pool must be free before
+# Unraid goes on to unmount it.
 /etc/rc.d/rc.guardian restart ram >/dev/null 2>&1

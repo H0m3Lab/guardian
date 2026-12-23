@@ -10,6 +10,7 @@
 # Usage: standby-verify.sh            (report: /var/log/standby-verify.log)
 . "$(cd "$(dirname "$0")" && pwd)/standby-lib.sh"
 [ "$(role)" = standby ] || { echo "only runs on the standby (role here: $(role))"; exit 1; }
+# --- Set-up: log, clone names, private temp folder ---------------------------------------------------------------------
 LOG=/var/log/standby-verify.log; : > $LOG
 exec > >(tee -a $LOG) 2>&1
 V=$POOL/verify; VM=/mnt/verify
@@ -33,6 +34,7 @@ strays() { # stop every running container that is not a drill database (allowed 
     docker stop "$n" </dev/null >/dev/null 2>&1; problem "container $n was started by Docker on the standby: stopped. Turn off its autostart, or remove it here"
   done < <(docker ps --format '{{.Names}}\t{{.Label "guardian.drill"}}' | awk -F'\t' '$2!="1"{print $1}'); }
 
+# always runs at the end, also after an error: test databases and clones away, Docker settings back as they were
 cleanup() {
   docker ps -aq --filter label=guardian.drill=1 2>/dev/null | xargs -r docker rm -f >/dev/null 2>&1
   ours && zfs destroy -r $V
@@ -49,6 +51,7 @@ trap cleanup EXIT
 log "=== failover drill on $(hostname)"
 
 # ---- Docker on (temporary)
+# the primary's Docker settings, as promote.sh would use them
 cp /boot/config/docker.cfg $SAVED_CFG
 cp $OUT/flash/docker.cfg /boot/config/docker.cfg; set_cfg /boot/config/docker.cfg DOCKER_ENABLED yes
 $EMCMD cmdStatus=Apply
@@ -56,6 +59,7 @@ for _ in $(seq 1 90); do docker info >/dev/null 2>&1 && break; sleep 2; done
 docker info >/dev/null 2>&1 || { problem "Docker would not start"; exit 1; }
 log "Docker started (test only)"
 sleep 5; strays
+# load the exported images now: a broken export must show up here and not during a promote
 while IFS=$'\t' read ref id f; do
   [ "$(docker image inspect -f '{{.Id}}' "$ref" 2>/dev/null)" = "$id" ] && continue
   zstd -dc "$OUT/images/$f" | docker load -q >/dev/null && log "loaded newer image $ref" || problem "image $ref failed to load"
@@ -138,6 +142,7 @@ done
 # ---- SQLite files
 log "--- SQLite"
 n=0
+# only files that really start with the SQLite header; other .db files are skipped
 while read f; do
   head -c 16 "$f" 2>/dev/null | grep -q "SQLite format 3" || continue
   r=$(sqlite3 "$f" "PRAGMA integrity_check;" </dev/null 2>&1 | head -1); n=$((n+1))

@@ -2,6 +2,9 @@
 # Guardian daemon control.  rc.guardian start|stop|restart|status [ram|auto]
 #   ram  = history in RAM (array stopped / stopping: the pool is never held open)
 #   auto = ram unless the array is started (used at install/boot, before the pool is mounted)
+#
+# Called by the plugin manifest (install, boot, removal), the event hooks (disks_mounted, stopping_svcs) and by hand.
+# Starts one daemon in the background; its output goes to /var/log/guardian.log.
 BIN=/usr/local/sbin/guardian
 CFG=/boot/config/plugins/guardian/config.json
 LOG=/var/log/guardian.log
@@ -19,8 +22,10 @@ running() {
   [ -n "$p" ] && [ "$(readlink -f /proc/$p/exe 2>/dev/null)" = "$BIN" ]
 }
 
+# Unraid's own state file says whether the array (and so the pool) is up
 array_started() { grep -qs '^mdState="STARTED"' /var/local/emhttp/var.ini; }
 
+# start [ram|auto]: does nothing when it already runs. A log above 2 MB is moved to .1 first.
 start() {
   running && { echo "guardian already running"; return 0; }
   [ -f $LOG ] && [ "$(stat -c %s $LOG)" -gt 2097152 ] && mv -f $LOG $LOG.1
@@ -28,12 +33,14 @@ start() {
   [ "$mode" = auto ] && { array_started && mode="" || mode=ram; }
   [ "$mode" = ram ] && extra=(-data-dir /var/lib/guardian)
   cd /
+  # setsid: the daemon outlives this shell; 9>&-: it must not inherit the lock, or every later start/stop would wait
   setsid $BIN daemon -config $CFG "${extra[@]}" >>$LOG 2>&1 < /dev/null 9>&- &
   echo $! > $PID
   sleep 1
   running && echo "guardian started${mode:+ (history in RAM)}" || { echo "guardian failed to start, see $LOG"; return 1; }
 }
 
+# ask the daemon to stop, wait up to 10 s, then kill it. Always succeeds, so restart goes on to start.
 stop() {
   if running; then
     kill "$(cat $PID)" 2>/dev/null

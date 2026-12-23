@@ -1,3 +1,11 @@
+// The daemon (`guardian daemon`, started by rc.guardian): start-up order, the running poller and peer puller, the DR
+// observer loop, and the read side of the page API (api.Backend).
+//
+// Reads: config.json, the saved snapshot, the DR script files (through drobs), hardware targets and paired peers.
+// Writes: the data dir (or RAM), a first config version, the optional Stackbrief file. It never starts a DR action by
+// itself; that only follows a request from the page (drdaemon.go). Untrusted input: reports from peers, checked in
+// internal/cluster.
+
 package main
 
 import (
@@ -25,6 +33,8 @@ import (
 	"github.com/H0m3Lab/guardian/internal/store"
 )
 
+// daemon is the whole running state. mu guards the fields that a settings change swaps (cfg, p, pl, dr, cancelRun,
+// runDone); take what you need under mu, then work without it.
 type daemon struct {
 	cfgPath      string
 	pluginDir    string
@@ -53,10 +63,13 @@ type daemon struct {
 	sbPath       string // the Stackbrief file last written (removed when the integration is switched off)
 }
 
+// runDaemon starts everything and blocks until SIGTERM/SIGINT. Returns 1 when the settings, the data dir or the
+// socket cannot be used. An unusable pool is not a reason to stop: it then runs on RAM.
 func runDaemon(cfgPath, dataOverride string, observeEvery, peerEvery time.Duration) int {
 	log.SetFlags(log.LstdFlags)
 	pluginDir := filepath.Dir(cfgPath)
 	versions := config.Versions{Dir: filepath.Join(pluginDir, "versions")}
+	// --- Settings: first start, fallback to a saved version, one version to go back to ---
 	if made, err := config.FirstRun(cfgPath, versions, time.Now()); err != nil {
 		log.Printf("first start: settings not written: %v", err)
 	} else if made {
@@ -85,6 +98,7 @@ func runDaemon(cfgPath, dataOverride string, observeEvery, peerEvery time.Durati
 			}
 		}
 	}
+	// --- Data dir: the pool, or RAM when the pool is not there ---
 	dataDir, ram := cfg.DataDir, dataOverride != ""
 	if ram {
 		dataDir = dataOverride
@@ -100,9 +114,11 @@ func runDaemon(cfgPath, dataOverride string, observeEvery, peerEvery time.Durati
 	}
 	d := &daemon{cfgPath: cfgPath, pluginDir: pluginDir, versions: versions, peerPaths: peer.DefaultPaths(pluginDir),
 		st: st, ramMode: ram, start: time.Now(), restoredFrom: restored, cfg: cfg, observeEvery: observeEvery, peerEvery: peerEvery}
+	// a server without a peer key still monitors itself, so this is not fatal
 	if err := peer.EnsureKey(d.peerPaths, cfg.ThisServer); err != nil {
 		log.Printf("peer key: %v (pairing unavailable)", err)
 	}
+	// a missing or damaged snapshot just means starting empty
 	var snap []model.TargetStatus
 	_ = st.ReadJSON("targets.json", &snap)
 	for _, g := range readGate(st.Dir(), 1) { // never record the same standby-check run twice (restarts)
@@ -110,6 +126,7 @@ func runDaemon(cfgPath, dataOverride string, observeEvery, peerEvery time.Durati
 	}
 	st.PrunePower(time.Now())
 
+	// --- Socket, then the background loops ---
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGTERM, syscall.SIGINT)
 	defer stop()
 
@@ -127,6 +144,7 @@ func runDaemon(cfgPath, dataOverride string, observeEvery, peerEvery time.Durati
 	go d.observerLoop(ctx)
 
 	log.Printf("guardian %s started as %s, %d target(s), %d peer(s), data in %s", version, cfg.ThisServer, len(cfg.Targets), len(cfg.Peers), dataDir)
+	// --- Shutdown: stop polling, let open requests finish (5 s at most), save the last readings ---
 	<-ctx.Done()
 	d.stopRun()
 	shut, cancel := context.WithTimeout(context.Background(), 5*time.Second)
@@ -144,12 +162,16 @@ func (d *daemon) startRun(parent context.Context, restore []model.TargetStatus) 
 	defer d.mu.Unlock()
 	cfg := d.cfg
 	ctx, cancel := context.WithCancel(parent)
+	// the poller hands every power reading to the history; a failed write is logged and polling goes on
 	p := poller.New(cfg, d.pluginDir, func(server string, s model.PowerSample) {
 		if err := d.st.AppendPower(server, s); err != nil {
 			log.Printf("power history: %v", err)
 		}
 	})
 	p.Restore(restore)
+	// Stops one server's report from being shown as another's: the reply must carry the name we asked for. An address
+	// that answers as somebody else (a service IP that moved) counts as failed and the next one is tried. A reply that
+	// is not JSON passes here and is refused by cluster.DecodeReport. (this check itself: untested)
 	pl := cluster.NewPuller(func(c context.Context, name string, addrs []string, budget time.Duration) ([]byte, string, []string, error) {
 		r, err := peer.Fetch(c, d.peerPaths, name, addrs, budget, func(b []byte) error {
 			var probe struct {
@@ -181,6 +203,7 @@ func (d *daemon) startRun(parent context.Context, restore []model.TargetStatus) 
 	}()
 }
 
+// stopRun stops the poller and the puller and waits until both have really ended.
 func (d *daemon) stopRun() {
 	d.mu.RLock()
 	cancel, done := d.cancelRun, d.runDone
@@ -192,6 +215,8 @@ func (d *daemon) stopRun() {
 }
 
 // apply switches to a new, already saved config.
+// The order matters: stop, take the last readings, swap the settings, start again with those readings, so the page
+// never goes empty. A changed or switched-off Stackbrief path has its old file removed.
 func (d *daemon) apply(ctx context.Context, cfg *config.Config) {
 	d.applyMu.Lock() // one at a time: two at once would leave a poller running for ever
 	defer d.applyMu.Unlock()
@@ -210,12 +235,16 @@ func (d *daemon) apply(ctx context.Context, cfg *config.Config) {
 	go d.collectDR(ctx)
 }
 
+// config returns the current settings. Treat them as read-only: a change makes a new Config and goes through apply.
 func (d *daemon) config() *config.Config {
 	d.mu.RLock()
 	defer d.mu.RUnlock()
 	return d.cfg
 }
 
+// --- Background loops: snapshot, history pruning, DR observer ---
+
+// saveSnapshot writes the last readings to the data dir, for the next start.
 func (d *daemon) saveSnapshot() {
 	d.mu.RLock()
 	p := d.p
@@ -245,6 +274,7 @@ func (d *daemon) housekeeping(ctx context.Context) {
 	}
 }
 
+// observerLoop refreshes the DR facts and the Stackbrief file every observeEvery, until the daemon stops.
 func (d *daemon) observerLoop(ctx context.Context) {
 	tick := time.NewTicker(d.observeEvery)
 	defer tick.Stop()
@@ -264,6 +294,8 @@ func (d *daemon) observerLoop(ctx context.Context) {
 	}
 }
 
+// collectDR reads the DR facts (read-only commands, see internal/drobs) and keeps them for the page and for peers.
+// Each new standby-check run also adds one line to gate.jsonl: did Guardian and standby-check agree?
 func (d *daemon) collectDR(ctx context.Context) {
 	cfg := d.config()
 	if !cfg.DR.Enabled {
@@ -272,6 +304,7 @@ func (d *daemon) collectDR(ctx context.Context) {
 		d.mu.Unlock()
 		return
 	}
+	// PoolAllowed is off in RAM mode: the array is stopping then, and a read on the pool could keep it busy
 	s := drobs.Settings{ScriptsDir: cfg.DR.ScriptsDir, DRDir: drDir(cfg), CronFile: cfg.DR.CronFile,
 		PoolAllowed: !d.ramMode, ManagedMark: peer.ManagedMark}
 	f := drobs.Collect(ctx, s, drobs.ExecRunner{Timeout: 15 * time.Second}, time.Now())
@@ -288,11 +321,13 @@ func (d *daemon) collectDR(ctx context.Context) {
 	}
 }
 
+// credSet says whether a login is stored, never what it is.
 func (d *daemon) credSet(name string) bool {
 	set, _ := config.CredentialInfo(d.pluginDir, name)
 	return set
 }
 
+// public is the part of the settings that peers may see.
 func (d *daemon) public() cluster.PublicConfig {
 	d.mu.RLock()
 	cfg, restored := d.cfg, d.restoredFrom
@@ -300,6 +335,7 @@ func (d *daemon) public() cluster.PublicConfig {
 	return cluster.Public(cfg, d.credSet, restored)
 }
 
+// buildView joins this server's own readings with what the peers reported last.
 func (d *daemon) buildView() cluster.View {
 	d.mu.RLock()
 	cfg, p, pl, dr := d.cfg, d.p, d.pl, d.dr
@@ -313,14 +349,17 @@ func (d *daemon) buildView() cluster.View {
 	return cluster.Build(self, pl.States(), time.Now())
 }
 
-// ---- api.Backend ----
+// --- Page API, read side (api.Backend); the changes are in actions.go ---
 
+// View is the Overview page: the combined view, the last 14 observer comparisons and how this daemon runs.
 func (d *daemon) View() any {
 	v := d.buildView()
 	return map[string]any{"view": v, "gate": readGate(d.st.Dir(), 14), "info": map[string]any{"this_server": v.ThisServer, "version": version,
 		"started_at": d.start.UTC(), "ram_mode": d.ramMode, "restored_from": d.restoredFrom}}
 }
 
+// PeerReport is what a paired server gets for `v1 status`: this server's own readings with 24 hours of power history,
+// and whether it reaches its own peers. Readings it got from other peers are never passed on.
 func (d *daemon) PeerReport() any {
 	d.mu.RLock()
 	cfg, p, pl, dr := d.cfg, d.p, d.pl, d.dr
@@ -340,6 +379,7 @@ func (d *daemon) PeerReport() any {
 		StartedAt: d.start.UTC(), Config: d.public(), Targets: p.Snapshot(), Power: power, DR: dr, Peers: pl.Links()}
 }
 
+// Power returns the power history of one server: our own samples if we have any, else the peer with the most samples.
 func (d *daemon) Power(server string, since time.Time) ([]model.PowerSample, error) {
 	ps, err := d.st.Power(server, since)
 	if err == nil && len(ps) > 0 {
@@ -353,6 +393,7 @@ func (d *daemon) Power(server string, since time.Time) ([]model.PowerSample, err
 		if s.Report == nil {
 			continue
 		}
+		// shift the peer's times by the difference between its clock and ours, or the graph would be off
 		offset := s.FetchedAt.Sub(s.Report.GeneratedAt)
 		var got []model.PowerSample
 		for _, p := range s.Report.Power[server] {

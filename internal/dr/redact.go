@@ -1,3 +1,7 @@
+// redact.go: hides secrets in DR script output and limits how much of that output is kept.
+// Used by the DR runner (cmd/guardian/drrun.go) and the scheduled jobs (schedrun.go). Reads the apps' .env files
+// (secret values, kept in memory only). Untrusted: every line of script output.
+
 // Package dr holds Guardian's DR actions (M3a): which action may run and how it is confirmed, the output filter,
 // the action history and the script checks. It runs the existing DR scripts unchanged; it never rewrites them.
 package dr
@@ -11,13 +15,17 @@ import (
 	"strings"
 )
 
-// Redactor removes credential-shaped text from a line of action output before it is stored or shown anywhere
-// . The DR drill prints container logs and command errors, which can carry passwords.
+// --- Hiding secrets: known values first, then by shape ---
+
+// Redactor removes credential-shaped text from a line of action output before it is stored or shown anywhere. The DR
+// drill prints container logs and command errors, which can carry passwords.
 type Redactor struct {
 	known []string // exact secret values (e.g. from the apps' .env files), longest first
 	inPEM bool
 }
 
+// Shapes of secrets whose value is not known. An unquoted value is hidden up to the first space, comma or semicolon.
+// Proven: redact_test.go TestRedactorHidesCredentialShapes, TestRedactorJSONAndPush, TestPWDKeysAreHidden.
 var (
 	// KEY=value / KEY: value where the key looks secret
 	kvRE = regexp.MustCompile(`(?i)\b([A-Z0-9_.-]*(PASS|PASSWD|PASSWORD|PWD|SECRET|TOKEN|API_?KEY|PRIVATE_?KEY|ACCESS_?KEY|DSN|CREDENTIAL)[A-Z0-9_.-]*)(\s*[=:]\s*)("[^"]*"|'[^']*'|[^\s,;]+)`)
@@ -52,7 +60,10 @@ func NewRedactor(known []string) *Redactor {
 	return &Redactor{known: k}
 }
 
-// Line returns line with secrets replaced by ***. PEM blocks are hidden whole, across lines.
+// Line returns line with secrets replaced by ***. PEM blocks are hidden whole, across lines. Proven: redact_test.go
+// TestRedactorPEM.
+// It remembers an open PEM block, so one Redactor must get the lines of one output in order. A block without an END
+// line hides everything after it.
 func (r *Redactor) Line(line string) string {
 	if strings.Contains(line, "-----BEGIN") && strings.Contains(line, "PRIVATE KEY") || strings.Contains(line, "-----BEGIN CERTIFICATE") {
 		r.inPEM = !strings.Contains(line, "-----END")
@@ -64,6 +75,7 @@ func (r *Redactor) Line(line string) string {
 		}
 		return ""
 	}
+	// Exact values first, longest first: they are found in the middle of ordinary text too.
 	for _, v := range r.known {
 		line = strings.ReplaceAll(line, v, mask)
 	}
@@ -85,6 +97,8 @@ func (r *Redactor) Line(line string) string {
 
 // EnvSecrets reads the values of secret-looking keys from every .env file one level below each dir
 // (e.g. /mnt/<pool>/projects/<app>/.env). Values are only kept in memory for the redactor, never stored.
+// A file that cannot be read is skipped; its values are then hidden by shape only. Proven (which keys count):
+// redact_test.go TestEnvSecrets.
 func EnvSecrets(dirs []string) []string {
 	var out []string
 	keyRE := regexp.MustCompile(`(?i)(PASS|PWD|SECRET|TOKEN|KEY|DSN|CREDENTIAL)`)
@@ -113,6 +127,8 @@ func EnvSecrets(dirs []string) []string {
 	return out
 }
 
+// --- Keeping the start and the end of a long output ---
+
 // Capped keeps the first head bytes and the last tail bytes of a stream of lines (SRE-3: 64 KB + 192 KB).
 type Capped struct {
 	Head, Tail int
@@ -122,6 +138,8 @@ type Capped struct {
 	Dropped    int // lines dropped between head and tail
 }
 
+// Add keeps a line in the head until that is full, then in the tail, where the oldest lines drop out. Not safe for
+// two goroutines at once (the runner holds a mutex). Proven: redact_test.go TestCapped.
 func (c *Capped) Add(line string) {
 	if c.head.Len()+len(line)+1 <= c.Head && len(c.tail) == 0 && c.Dropped == 0 {
 		c.head.WriteString(line)
@@ -137,6 +155,7 @@ func (c *Capped) Add(line string) {
 	}
 }
 
+// String returns the kept text, with a note where lines were left out.
 func (c *Capped) String() string {
 	var b strings.Builder
 	b.WriteString(c.head.String())
@@ -159,6 +178,7 @@ func (c *Capped) LastLines(n int) []string {
 	return all
 }
 
+// itoa writes a number that is not negative.
 func itoa(n int) string {
 	if n == 0 {
 		return "0"

@@ -1,3 +1,6 @@
+// gate_test.go: tests the DR action rules (Decide in gate.go) with made-up facts about two servers, srv-a and srv-b.
+// The last test reads dr-scripts/promote.sh.
+
 package dr
 
 import (
@@ -7,15 +10,19 @@ import (
 	"time"
 )
 
+// --- Test facts ---
+
 var t0 = time.Date(2026, 12, 9, 12, 0, 0, 0, time.UTC)
 var hs = map[string]string{"promote.sh": "aa", "demote.sh": "bb"}
 
+// standby is a healthy pair seen from the standby, with no dry run done yet.
 func standby() Facts {
 	return Facts{This: "srv-b", PairPeer: "srv-a", Role: "standby", Hashes: hs, PeerReachable: true,
 		PeerRole: "primary", PeerHashes: map[string]string{"promote.sh": "aa", "demote.sh": "bb"},
 		LastDry: map[string]DryRunResult{}, Verdict: VerdictAnswers, Now: t0}
 }
 
+// keys lists the tokens a decision asks for, in page order.
 func keys(d Decision) string {
 	var k []string
 	for _, t := range d.Tokens {
@@ -24,6 +31,9 @@ func keys(d Decision) string {
 	return strings.Join(k, ",")
 }
 
+// --- Drill, lock and dry run ---
+
+// The drill needs: the standby role, a set and reachable pair member, identical and safe scripts.
 func TestDrill(t *testing.T) {
 	d := Decide(Request{Action: Drill}, standby())
 	if !d.Allowed || d.Script != "standby-verify.sh" || !d.PeerLock || keys(d) != "" {
@@ -56,6 +66,7 @@ func TestDrill(t *testing.T) {
 	}
 }
 
+// A held lock refuses; a stale one can be taken over with a typed word.
 func TestLockStates(t *testing.T) {
 	f := standby()
 	f.LockState, f.LockHolder = "held", "srv-a (promote)"
@@ -69,6 +80,7 @@ func TestLockStates(t *testing.T) {
 	}
 }
 
+// A dry run always gets --dry-run. Without the peer only an emergency dry run is possible.
 func TestDryRunArgs(t *testing.T) {
 	d := Decide(Request{Action: DryRun, Mode: "planned"}, standby())
 	if !d.Allowed || strings.Join(d.Args, " ") != "--planned --dry-run" || keys(d) != "" {
@@ -90,11 +102,15 @@ func TestDryRunArgs(t *testing.T) {
 	}
 }
 
+// --- Promote ---
+
+// withDry adds one finished dry run with this mode, exit code and age.
 func withDry(f Facts, mode string, exit int, still bool, age time.Duration) Facts {
 	f.LastDry = map[string]DryRunResult{mode: {ID: "d1", Mode: mode, Finished: t0.Add(-age), Exit: exit, StillAnswers: still, Hashes: hs, Verdict: f.Verdict}}
 	return f
 }
 
+// A planned promote needs a recent, passed dry run of the same mode, unchanged scripts and a primary peer.
 func TestPlannedPromote(t *testing.T) {
 	if Decide(Request{Action: Promote, Mode: "planned"}, standby()).Allowed {
 		t.Fatal("promote without dry run")
@@ -130,12 +146,14 @@ func TestPlannedPromote(t *testing.T) {
 	}
 }
 
+// emergencyFacts: the peer does not answer; verdict is what the evidence says about it.
 func emergencyFacts(verdict string) Facts {
 	f := standby()
 	f.PeerReachable, f.PeerRole, f.PeerHashes, f.Verdict = false, "", nil, verdict
 	return f
 }
 
+// How sure we are that the old primary is off decides how much has to be typed.
 func TestEmergencyPromote(t *testing.T) {
 	f := withDry(emergencyFacts(VerdictConfirmedOff), "emergency", 0, false, time.Minute)
 	d := Decide(Request{Action: Promote, Mode: "emergency"}, f)
@@ -159,6 +177,7 @@ func TestEmergencyPromote(t *testing.T) {
 	}
 }
 
+// Force is accepted only after "still answers", never on a conflict or when it is not needed.
 func TestForce(t *testing.T) {
 	f := withDry(emergencyFacts(VerdictAnswers), "emergency", 1, true, time.Minute)
 	if Decide(Request{Action: Promote, Mode: "emergency"}, f).Allowed {
@@ -182,6 +201,9 @@ func TestForce(t *testing.T) {
 	}
 }
 
+// --- Demote ---
+
+// primary is a healthy pair seen from the primary.
 func primary() Facts {
 	f := standby()
 	f.This, f.PairPeer, f.Role, f.PeerRole = "srv-a", "srv-b", "primary", "standby"
@@ -189,6 +211,7 @@ func primary() Facts {
 	return f
 }
 
+// Final sync to a standby; --no-final-sync when the peer is primary too or does not answer; refused otherwise.
 func TestDemoteCases(t *testing.T) {
 	d := Decide(Request{Action: Demote}, primary())
 	if !d.Allowed || len(d.Args) != 0 || keys(d) != "name" || !d.PeerLock {

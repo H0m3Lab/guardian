@@ -6,6 +6,11 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+### Docs
+
+- Plain-English comments in every file, section by section. No behaviour change. The DR scripts' hashes change with them:
+  update both servers of a pair together, and repeat the dry runs.
+
 ## [0.5.0] - 2026-12-22
 
 First public release. Versions 0.1 to 0.4 were developed and run privately on three servers (read-only hardware

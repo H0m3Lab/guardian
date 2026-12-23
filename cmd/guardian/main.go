@@ -8,6 +8,13 @@
 //	guardian dr-run <id>                             detached DR action runner (started by the daemon)
 //	guardian dr-busy                                 exit 0 while a DR action holds the lock (plugin upgrade guard)
 //	guardian version
+//	guardian run <job>                               one scheduled DR job (called by the managed cron lines)
+//	guardian schedule-restore                        put the original DR cron file back (plugin removal)
+//	guardian unpair-all                              remove every peer's SSH access (plugin removal)
+//
+// This file only picks the command and holds the small ones. Who calls it: rc.guardian, the plugin's install and
+// remove scripts, sshd (peer-api), cron (run), the daemon itself (dr-run) and an admin in a shell. It talks to the
+// daemon over the root-only socket. Untrusted input: SSH_ORIGINAL_COMMAND, which is text from the other server.
 package main
 
 import (
@@ -26,11 +33,15 @@ import (
 	"github.com/H0m3Lab/guardian/internal/poller"
 )
 
+// version is set when the release is built (-X main.version).
 var version = "dev"
 
+// sockPath is where the daemon listens; only root can open it (see api.Listen).
 const sockPath = "/var/run/guardian.sock"
 
 func defaultConfig() string { return filepath.Join(config.DefaultDir, config.DefaultFile) }
+
+// --- Command line: which subcommand runs ---
 
 func main() {
 	if len(os.Args) < 2 {
@@ -56,6 +67,8 @@ func main() {
 		target := fs.String("target", "", "target id")
 		_ = fs.Parse(args)
 		os.Exit(pollOnce(*cfgPath, *target))
+	// args come from the forced command in authorized_keys (trusted: written at pairing). SSH_ORIGINAL_COMMAND is what
+	// the other server asked for (untrusted: peer.ParseCommand checks it).
 	case "peer-api":
 		os.Exit(peerAPI(defaultConfig(), args, os.Getenv("SSH_ORIGINAL_COMMAND"), os.Stdout))
 	case "dr-run":
@@ -80,6 +93,9 @@ func usage() {
 	os.Exit(2)
 }
 
+// --- Talking to the running daemon ---
+
+// socketClient is an HTTP client that always connects to the daemon's socket; the host name in the URL is ignored.
 func socketClient(timeout time.Duration) *http.Client {
 	return &http.Client{Timeout: timeout, Transport: &http.Transport{
 		DialContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
@@ -87,6 +103,8 @@ func socketClient(timeout time.Duration) *http.Client {
 		}}}
 }
 
+// getSocket prints one daemon reply as it is. Exit 1 only when the daemon does not answer: an error reply from the
+// daemon is printed too, but still exits 0.
 func getSocket(path string, out io.Writer) int {
 	resp, err := socketClient(10 * time.Second).Get("http://guardian" + path)
 	if err != nil {
@@ -98,6 +116,8 @@ func getSocket(path string, out io.Writer) int {
 	return 0
 }
 
+// pollOnce reads one target without the daemon and without saving anything. The result is printed even when the poll
+// failed, so the admin sees how far it got; the exit code is then 1.
 func pollOnce(cfgPath, target string) int {
 	cfg, err := config.Load(cfgPath)
 	if err != nil {

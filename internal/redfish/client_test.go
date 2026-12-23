@@ -1,3 +1,6 @@
+// Tests for the request path (GET only, paths, redirects, password in errors) and the sensor and storage passes,
+// against a local fake BMC.
+
 package redfish
 
 import (
@@ -9,6 +12,7 @@ import (
 	"testing"
 )
 
+// The refusal must happen before the request leaves: the server counts what reaches it.
 func TestTransportRefusesNonGET(t *testing.T) {
 	hits := 0
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { hits++ }))
@@ -43,6 +47,7 @@ func TestErrorsNeverContainPassword(t *testing.T) {
 	}
 }
 
+// Answers shaped like an iDRAC8: roll-up critical while Health is OK, an empty fan slot, one failed power supply.
 func TestCollectSensorsIDRAC8Shapes(t *testing.T) {
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.Method != http.MethodGet {
@@ -90,6 +95,7 @@ func TestCollectSensorsIDRAC8Shapes(t *testing.T) {
 	}
 }
 
+// The second server stands for a host that would collect the password.
 func TestRedirectNotFollowed(t *testing.T) {
 	hits := 0
 	other := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { hits++; w.Write([]byte("{}")) }))
@@ -104,6 +110,7 @@ func TestRedirectNotFollowed(t *testing.T) {
 	}
 }
 
+// Tricks with "..", encoding, double slashes and other hosts are refused; normal links still work.
 func TestPathStaysInRedfish(t *testing.T) {
 	hits := 0
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { hits++; w.Write([]byte("{}")) }))
@@ -124,6 +131,7 @@ func TestPathStaysInRedfish(t *testing.T) {
 	}
 }
 
+// Lists longer than maxMembers are refused, and a firmware entry that cannot be read shows up as a gap.
 func TestEndlessListsAndFailedFirmwareAreNotSilent(t *testing.T) {
 	many := strings.Repeat(`{"@odata.id":"/redfish/v1/x"},`, maxMembers) + `{"@odata.id":"/redfish/v1/x"}`
 	body := `{"Members":[` + many + `]}`

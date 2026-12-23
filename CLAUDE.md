@@ -50,6 +50,7 @@ docs/                runbook.md, dr-setup.md, status-summary-v1.md
 | Format check | `gofmt -l .` (must print nothing) |
 | Vet / test | `go vet ./...` / `go test ./...` |
 | DR settings test | `bash tests/dr-conf.sh` |
+| DR safety test | `sudo bash tests/dr-safety.sh` (throwaway machine or container: needs root) |
 | Lint scripts | `shellcheck -S warning -x dr-scripts/*.sh tests/*.sh scripts/*.sh plugin/src/etc/rc.d/rc.guardian` |
 | Package | `scripts/package.sh <version> "<note>"` (add `--local` for a manifest without GitHub URLs) |
 

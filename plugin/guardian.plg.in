@@ -8,6 +8,11 @@
 <!ENTITY sha256    "@SHA256@">
 <!ENTITY plgdir    "/boot/config/plugins/&name;">
 ]>
+<!--
+Template: scripts/package.sh fills the placeholders between at signs (version, checksums, change note, addresses) and
+writes guardian.plg. Unraid runs the FILE blocks from top to bottom at install, at update and at every boot; the block
+with Method="remove" runs only when the plugin is removed. Every script here runs as root.
+-->
 <PLUGIN name="&name;" author="&author;" version="&version;"@PLUGINURL@ min="7.0.0" icon="guardian.png" launch="Guardian">
 
 <CHANGES>
@@ -49,6 +54,7 @@ exit 0
 <SHA256>&sha256;</SHA256>
 </FILE>
 
+<!-- after the package: clean up, set the file modes and (re)start the daemon -->
 <FILE Run="/bin/bash">
 <INLINE>
 # remove older packages from the flash, keep this one
@@ -63,6 +69,11 @@ fi
 </INLINE>
 </FILE>
 
+<!--
+Removal: refuse during a DR action, stop the daemon, then undo what Guardian changed outside its own folder (the DR
+schedule and its SSH lines). This must happen before the package is removed, because the guardian program does it.
+Settings and credentials stay on the flash.
+-->
 <FILE Run="/bin/bash" Method="remove">
 <INLINE>
 if [ -x /usr/local/sbin/guardian ] &amp;&amp; /usr/local/sbin/guardian dr-busy; then

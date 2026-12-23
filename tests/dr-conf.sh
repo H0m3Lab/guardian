@@ -4,6 +4,7 @@
 # dr.conf is parsed, not executed. Runs as any user, no Unraid needed: fake commands on PATH record every call.
 # usage: bash tests/dr-conf.sh
 set -u
+# --- Set-up: fake commands that only write down that they were called ---------------------------------------------------
 D=$(cd "$(dirname "$0")/../dr-scripts" && pwd)
 T=$(mktemp -d); trap 'rm -rf "$T"' EXIT
 mkdir -p "$T/bin" "$T/hl"
@@ -15,6 +16,7 @@ FAILS=0; N=0
 pass() { N=$((N+1)); }
 fail() { echo "FAIL  $*"; FAILS=$((FAILS+1)); }
 
+# complete, valid settings; each case below breaks one thing. 198.18.0.0/15 is a range reserved for tests.
 good='POOL="pool1"
 FREQ_DS="appdata projects backups"
 NIGHT_DS="isos"
@@ -23,6 +25,7 @@ LANIF="br0"
 APPS="proxy web"'
 echo 198.18.0.12 > "$T/hl/peer"; echo primary > "$T/hl/role"
 
+# runs every script with these settings: exit 3, no fake command called, no file made by smuggled code
 expect_refused() { # <case name> <dr.conf content or "MISSING">
   if [ "$2" = MISSING ]; then rm -f "$T/hl/dr.conf"; else printf '%s\n' "$2" > "$T/hl/dr.conf"; fi
   for s in "replicate.sh frequent" "replicate.sh nightly" sync-config.sh standby-check.sh standby-verify.sh \
@@ -34,6 +37,7 @@ expect_refused() { # <case name> <dr.conf content or "MISSING">
   done
 }
 
+# --- Cases ---------------------------------------------------------------------------------------------------------------
 expect_refused "missing file" MISSING
 expect_refused "no SERVICE_IP" "$(echo "$good" | grep -v SERVICE_IP)"
 expect_refused "no POOL" "$(echo "$good" | grep -v POOL)"

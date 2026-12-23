@@ -1,3 +1,6 @@
+// Tests for the schedule takeover: what is read from the old cron file, what is refused, and that the new lines keep the
+// same times, scripts and after-success commands. Text only; nothing is run.
+
 package sched
 
 import (
@@ -7,6 +10,7 @@ import (
 
 const dir = "/mnt/tank/projects/standby"
 
+// original has the shape of a real DR cron file: four jobs, each with an after-success command.
 const original = `# Warm standby (scripts exit unless this server's role fits)
 */15 * * * * /mnt/tank/projects/standby/replicate.sh frequent > /dev/null 2>&1 && /mnt/tank/projects/uptime-kuma/push.sh repl-frequent
 45 1 * * * /mnt/tank/projects/standby/replicate.sh nightly > /dev/null 2>&1 && /mnt/tank/projects/uptime-kuma/push.sh repl-nightly
@@ -47,6 +51,7 @@ func TestParseOriginalRefusesUnknown(t *testing.T) {
 	}
 }
 
+// Render, then read back: the same jobs, and the exact cron line with its fallback to the plain script.
 func TestRenderRoundTrip(t *testing.T) {
 	lines, comments, _ := ParseOriginal(original, dir)
 	out := Render(lines, comments, dir)

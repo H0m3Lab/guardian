@@ -4,6 +4,10 @@
 #  On the standby: has replication stopped arriving (= primary may be down)?
 # Notifies only when something is wrong; run by hand to see every check.
 . "$(cd "$(dirname "$0")" && pwd)/standby-lib.sh"
+#
+# Changes no data or setting: reads ZFS, state files and the peer over SSH, writes its own log, sends notifications.
+# Exit 0 = all good, 1 = at least one problem.
+# Guardian compares these PROBLEM lines with its own checks (internal/drobs/compare.go): keep their wording stable.
 LOG=$LOGDIR/standby-check.log; [ "$(role)" = primary ] || LOG=/var/log/standby-check.log   # standby pool is read-only
 rotate_log $LOG
 [ -t 1 ] && exec > >(tee -a $LOG) 2>&1 || exec >>$LOG 2>&1
@@ -18,6 +22,8 @@ age_of() { # <snapshot full name> [peer] -> seconds since creation
   else c=$(zfs get -Hp -o value creation "$1" 2>/dev/null); fi
   is_num "$c" && echo $(( now - c )) || echo 999999999; }   # the peer's answer is untrusted. Proven: tests/dr-safety.sh
 
+# --- On the standby: is replication still arriving? --------------------------------------------------------------------
+# limits: 1 hour for the frequent datasets, 26 hours for the nightly ones
 case $(role) in
 standby)
   for ds in $ALL_DS; do
@@ -27,6 +33,8 @@ standby)
   done
   ;;
 primary)
+  # --- On the primary: could the standby take over? ----------------------------------------------------------------------
+  # without an answer from the peer, only that one problem is reported: every other check needs the peer
   prole=$(peer cat $ROLE_FILE 2>/dev/null)
   [ "$prole" = standby ] && ok "peer $PEER is standby" || bad "peer $PEER role '${prole:-unreachable}'"
   if [ -n "$prole" ]; then
@@ -40,6 +48,7 @@ primary)
     done
     tok=$(peer "zfs get -H -o name,value -r receive_resume_token $POOL" | awk '$2!="-"{print $1}')
     [ -z "$tok" ] || bad "partial receive left on peer: $tok"
+    # pool health, then: same Unraid version, plugins, license and web port
     h=$(peer zpool list -H -o health,capacity $POOL)
     case "$h" in ONLINE*) ok "peer pool $h";; *) bad "peer pool: $h";; esac
     [ "$(cat /etc/unraid-version)" = "$(peer cat /etc/unraid-version)" ] && ok "same Unraid version" \
@@ -49,6 +58,7 @@ primary)
     peer 'ls /boot/config/*.key' | grep -qv Trial.key && ok "peer has a real license" || bad "peer only has a Trial license"
     pp=$(peer "sed -n 's/^PORT=\"\(.*\)\"/\1/p' /boot/config/ident.cfg")
     [ "$pp" != 80 ] && ok "peer GUI port $pp (80/443 free for a reverse proxy)" || bad "peer GUI is on port 80 (a reverse proxy app on the promoted server needs it)"
+    # Docker and VMs must be off there: a running app would write to data that replication replaces
     pe=$(peer "grep -h '^DOCKER_ENABLED\|^SERVICE' /boot/config/docker.cfg /boot/config/domain.cfg" | tr '\n' ' ')
     if [ "$pe" = 'DOCKER_ENABLED="no" SERVICE="disable" ' ]; then ok "peer Docker/VMs off"
     elif [ "$pe" = 'DOCKER_ENABLED="yes" SERVICE="disable" ' ] && [ -n "$STANDBY_CONTAINERS" ]; then
@@ -80,6 +90,7 @@ primary)
 *) bad "role file missing or unknown ($(role))" ;;
 esac
 
+# --- Result ------------------------------------------------------------------------------------------------------------
 if [ ${#P[@]} -gt 0 ]; then
   note "Standby check: ${#P[@]} problem(s)" "$(printf '%s; ' "${P[@]}")" warning
   log "=== ${#P[@]} problem(s)"; exit 1

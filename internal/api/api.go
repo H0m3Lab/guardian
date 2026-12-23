@@ -1,6 +1,6 @@
 // Package api serves the daemon's JSON over a root-only unix socket. The Unraid pages' PHP proxy (behind the Unraid
-// login and CSRF check) and the local peer-api command are the only clients. Reads are GET; the few changes the
-// Settings page can make are POST with a small JSON body to fixed action names.
+// login and CSRF check) and this program's own commands (peer-api, status, pairing) are the clients. Reads are GET; the
+// few changes the pages can make are POST with a small JSON body to fixed action names.
 package api
 
 import (
@@ -17,13 +17,18 @@ import (
 	"github.com/H0m3Lab/guardian/internal/model"
 )
 
+// --- Errors and the daemon's side of the API ---
+
 // UserError is a validation problem the page may show as is (it never contains secrets).
 type UserError struct{ Msg string }
 
 func (e UserError) Error() string { return e.Msg }
 
+// Userf makes an error whose text is shown on the page. Never put a secret or a raw system error with one in it.
 func Userf(msg string) error { return UserError{Msg: msg} }
 
+// Backend is what the daemon provides (cmd/guardian daemon.go, actions.go, drdaemon.go); the tests use a fake one.
+// DRLog's id comes straight from the URL: the backend must check it.
 type Backend interface {
 	View() any
 	Power(server string, since time.Time) ([]model.PowerSample, error)
@@ -46,10 +51,16 @@ var Actions = map[string]bool{
 	"schedule-on": true, "schedule-off": true, "schedule-pause": true, "schedule-resume": true, // M3b schedule switch
 }
 
+// maxBody is the most bytes one POST may carry (256 KB); a settings file is far smaller.
 const maxBody = 256 << 10
 
+// --- Routes: every path and what it accepts ---
+
+// Handler builds the routes. There is no login here: the socket is only open to root (Listen), and the browser side is
+// checked before it (Unraid's login and CSRF token, include/api.php).
 func Handler(b Backend) http.Handler {
 	mux := http.NewServeMux()
+	// Stops a read path from being used for changes. Proven: api_test.go TestReadsAreGETOnly.
 	get := func(path string, f func(w http.ResponseWriter, r *http.Request)) {
 		mux.HandleFunc(path, func(w http.ResponseWriter, r *http.Request) {
 			if r.Method != http.MethodGet {
@@ -67,6 +78,7 @@ func Handler(b Backend) http.Handler {
 		reply(w, "dr log", func() (any, error) { return b.DRLog(r.URL.Query().Get("id")) })
 	})
 	get("/v1/power", func(w http.ResponseWriter, r *http.Request) {
+		// a missing, bad or too large number of hours becomes one day; the history holds 7 days
 		h, _ := strconv.Atoi(r.URL.Query().Get("hours"))
 		if h <= 0 || h > 24*7 {
 			h = 24
@@ -82,6 +94,8 @@ func Handler(b Backend) http.Handler {
 		f := f
 		get(path, func(w http.ResponseWriter, r *http.Request) { reply(w, path, f) })
 	}
+	// Stops a link or image from triggering a change (POST only), any action not on the list, and oversized bodies. A
+	// refused request never reaches the backend. Proven: api_test.go TestActionsArePOSTOnlyAllowlistedAndLimited.
 	mux.HandleFunc("/v1/action/", func(w http.ResponseWriter, r *http.Request) {
 		if r.Method != http.MethodPost {
 			http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
@@ -102,6 +116,10 @@ func Handler(b Backend) http.Handler {
 	return mux
 }
 
+// --- Replies ---
+
+// reply sends f's result. Only a UserError's own text reaches the page; any other error goes to the log, because it can
+// hold paths or command output (the general text: untested).
 func reply(w http.ResponseWriter, what string, f func() (any, error)) {
 	v, err := f()
 	if err != nil {
@@ -117,6 +135,7 @@ func reply(w http.ResponseWriter, what string, f func() (any, error)) {
 	writeJSON(w, v)
 }
 
+// writeErr sends {"error": msg}. no-store here and below: these replies must not stay in a browser cache.
 func writeErr(w http.ResponseWriter, code int, msg string) {
 	w.Header().Set("Content-Type", "application/json")
 	w.Header().Set("Cache-Control", "no-store")
@@ -132,7 +151,12 @@ func writeJSON(w http.ResponseWriter, v any) {
 	_ = enc.Encode(v)
 }
 
+// --- Socket ---
+
 // Listen opens the unix socket with mode 0600 (root only).
+// A socket file left by a killed daemon is removed first. The umask is set before the file is made, so there is no
+// moment in which another user could connect. Proven: api_test.go TestSocketIsRootOnly (the final mode; the short
+// moment before chmod: untested).
 func Listen(path string) (net.Listener, error) {
 	_ = os.Remove(path)
 	old := syscallUmask(0o177)

@@ -1,3 +1,7 @@
+// puller.go: reads every paired peer's report once a minute and remembers the last good one.
+// Run by the daemon (cmd/guardian). Fetches over ssh through the peer package and saves peer states through Saver.
+// Untrusted: every reply, which goes through DecodeReport first.
+
 package cluster
 
 import (
@@ -10,6 +14,8 @@ import (
 
 	"github.com/H0m3Lab/guardian/internal/config"
 )
+
+// --- What the puller works with ---
 
 // FetchFunc gets one peer's raw report (the peer package's ssh client in production, a fake in tests).
 type FetchFunc func(ctx context.Context, peer string, addrs []string, budget time.Duration) (body []byte, addr string, tried []string, err error)
@@ -34,9 +40,12 @@ type Puller struct {
 	pulls map[string]int
 }
 
+// NewPuller sets the normal times: a pull every minute, at most 25 seconds each.
 func NewPuller(fetch FetchFunc, save Saver) *Puller {
 	return &Puller{Every: time.Minute, Budget: 25 * time.Second, Fetch: fetch, Save: save, Now: time.Now, state: map[string]*PeerState{}, pulls: map[string]int{}}
 }
+
+// --- State kept across a restart or a settings change ---
 
 // Restore loads saved peer states so a restart still shows each peer's last report (marked not current).
 func (p *Puller) Restore(peers []config.Peer) {
@@ -67,6 +76,10 @@ func (p *Puller) Seed(s PeerState) {
 	}
 }
 
+// --- Pulling ---
+
+// Run pulls all peers until ctx ends; each peer's next pull starts after its last one is done. Proven:
+// cluster_test.go TestSlowPeerDoesNotDelayOthersAndAddressFailover.
 func (p *Puller) Run(ctx context.Context, peers []config.Peer) {
 	var wg sync.WaitGroup
 	for _, pe := range peers {
@@ -93,6 +106,7 @@ func (p *Puller) Run(ctx context.Context, peers []config.Peer) {
 }
 
 // PullOnce reads one peer now (last good address first).
+// Proven (address order): cluster_test.go TestSlowPeerDoesNotDelayOthersAndAddressFailover.
 func (p *Puller) PullOnce(ctx context.Context, pe config.Peer) {
 	p.mu.RLock()
 	prev := p.state[pe.Name]
@@ -110,10 +124,12 @@ func (p *Puller) PullOnce(ctx context.Context, pe config.Peer) {
 	addrs := ordered(pe.Addresses, last)
 	start := p.Now()
 	body, addr, tried, err := p.Fetch(ctx, pe.Name, addrs, p.Budget)
+	// A stop or a settings change cut the pull off: that says nothing about the peer.
 	if ctx.Err() != nil {
 		return
 	}
 	now := p.Now()
+	// What did the peer answer? A reply that fails DecodeReport is never used.
 	var rep *Report
 	status := "ok"
 	if err == nil {
@@ -137,6 +153,7 @@ func (p *Puller) PullOnce(ctx context.Context, pe config.Peer) {
 	}
 	changed := st.Status != status
 	st.Addresses, st.LastAttempt, st.Status, st.Tried = pe.Addresses, start, status, tried
+	// A failed pull keeps the last good report; its status tells the view that it is not current.
 	if err == nil {
 		st.LastOK, st.Address, st.Error, st.Report, st.FetchedAt = now, addr, "", rep, now
 	} else {
@@ -158,6 +175,7 @@ func (p *Puller) PullOnce(ctx context.Context, pe config.Peer) {
 	}
 }
 
+// ordered puts the address that worked last in front.
 func ordered(addrs []string, first string) []string {
 	if first == "" || !contains(addrs, first) {
 		return addrs // nothing worked yet, or the last good address is no longer configured
@@ -179,6 +197,8 @@ func contains(xs []string, x string) bool {
 	}
 	return false
 }
+
+// --- What others may read ---
 
 // States returns copies of every peer state.
 func (p *Puller) States() []PeerState {

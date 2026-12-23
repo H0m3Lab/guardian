@@ -1,3 +1,7 @@
+// authkeys.go: adds and removes Guardian's own lines in root's authorized_keys, on the flash and live.
+// Called when pairing, unpairing and removing the plugin (cmd/guardian). A mistake here can lock the admin out or
+// stop replication. Untrusted: the new line, which comes from a pasted pairing string.
+
 package peer
 
 import (
@@ -19,6 +23,7 @@ import (
 //   - keeps a timestamped copy, writes a temp file in the same folder and renames it into place,
 //   - re-reads and verifies every other line is byte-identical, else restores the copy and fails.
 
+// ErrDrift: the two copies are not the same, so writing one result to both would lose somebody's change.
 var ErrDrift = errors.New("the flash and live authorized_keys differ outside Guardian's lines; fix that first (nothing changed)")
 
 // managedRe is exactly the line pairing writes. Someone else's key that only has a similar comment is not ours and is
@@ -26,6 +31,7 @@ var ErrDrift = errors.New("the flash and live authorized_keys differ outside Gua
 var managedRe = regexp.MustCompile(`^restrict,from="[0-9a-fA-F:.,]+",command="[^" ]+ peer-api ([A-Za-z0-9][A-Za-z0-9._-]{0,63})" ssh-ed25519 [A-Za-z0-9+/=]+ ` +
 	regexp.QuoteMeta(ManagedMark) + `([A-Za-z0-9][A-Za-z0-9._-]{0,63})\r?$`)
 
+// isManaged: the whole line looks as pairing writes it, with the same peer name in the command and in the comment.
 func isManaged(line string) bool {
 	m := managedRe.FindStringSubmatch(line)
 	return m != nil && m[1] == m[2]
@@ -34,6 +40,8 @@ func isManaged(line string) bool {
 func isManagedFor(line, name string) bool {
 	return isManaged(line) && strings.HasSuffix(strings.TrimRight(line, "\r"), " "+ManagedMark+name)
 }
+
+// --- Reading and changing the text ---
 
 // OtherLinesHash hashes every line Guardian does not manage (byte-exact, order kept).
 func OtherLinesHash(content []byte) string {
@@ -91,11 +99,18 @@ func edit(content []byte, name, line string) []byte {
 	return []byte(r)
 }
 
+// --- Writing the files: check all first, then copy, write and read back each one ---
+
 // SetAuthorized adds/replaces (line != "") or removes (line == "") the managed line for name in every file.
+// When a write or the check after it fails, the files changed so far are put back (untested). Proven (other lines
+// unchanged; drift, links and foreign lines refused): peer_test.go TestAuthorizedKeysKeepsDRTrustByteIdentical,
+// TestAuthorizedKeysRefusesDriftSymlinksAndInjection.
 func SetAuthorized(files []string, name, line string, now time.Time) error {
 	if !nameRe.MatchString(name) {
 		return errors.New("invalid peer name")
 	}
+	// Only a complete Guardian line for this peer may be added. Stops a second line or somebody else's key from
+	// slipping in. Proven: peer_test.go TestAuthorizedKeysRefusesDriftSymlinksAndInjection.
 	if line != "" && (strings.ContainsAny(line, "\r\n") || !isManagedFor(line, name)) {
 		return errors.New("refusing to write a line that is not an Guardian peer line")
 	}
@@ -106,6 +121,7 @@ func SetAuthorized(files []string, name, line string, now time.Time) error {
 	}
 	var st []state
 	var want string
+	// First pass: read and check every file; nothing is written yet.
 	for i, f := range files {
 		fi, err := os.Lstat(f)
 		if err != nil {
@@ -131,6 +147,7 @@ func SetAuthorized(files []string, name, line string, now time.Time) error {
 			_ = atomicWrite(st[j].path, st[j].orig, st[j].mode)
 		}
 	}
+	// Second pass: keep a copy, write, read back and compare.
 	for i := range st {
 		// never overwrite an existing copy (two edits in the same second must not lose the older one)
 		bk := fmt.Sprintf("%s.ug-bak-%s", st[i].path, now.UTC().Format("20060102-150405"))
@@ -167,6 +184,8 @@ func SetAuthorized(files []string, name, line string, now time.Time) error {
 	return nil
 }
 
+// pruneBackups keeps the newest copies (their names sort by time). Proven: peer_test.go
+// TestAuthorizedKeysKeepsDRTrustByteIdentical.
 func pruneBackups(path string, keep int) {
 	m, _ := filepath.Glob(path + ".ug-bak-*")
 	sort.Strings(m)
@@ -176,6 +195,8 @@ func pruneBackups(path string, keep int) {
 	}
 }
 
+// atomicWrite writes a temp file in the same folder and renames it, so a power cut never leaves half a file under the
+// real name.
 func atomicWrite(path string, b []byte, mode os.FileMode) error {
 	f, err := os.CreateTemp(filepath.Dir(path), "."+filepath.Base(path)+".tmp*")
 	if err != nil {

@@ -1,3 +1,9 @@
+// What the Settings page can change: settings, logins, versions, import/export and pairing (api.Backend, write side).
+// Called by internal/api for POST /v1/action/<name> and a few reads.
+//
+// Writes config.json and its versions, .cred files, root's authorized_keys (Guardian's lines only) and Guardian's
+// known_hosts. Untrusted input: every request body, the imported file and the pasted pairing string.
+
 package main
 
 import (
@@ -14,6 +20,7 @@ import (
 	"github.com/H0m3Lab/guardian/internal/peer"
 )
 
+// credView is all the page learns about a stored login: its name, whether it is set, and when it changed.
 type credView struct {
 	Name    string    `json:"name"`
 	Set     bool      `json:"set"`
@@ -33,6 +40,7 @@ func (d *daemon) OwnConfig() any {
 		set, upd := config.CredentialInfo(d.pluginDir, t.Credential)
 		creds = append(creds, credView{Name: t.Credential, Set: set, Updated: upd})
 	}
+	// taken from authorized_keys itself, not from the settings, so leftover SSH access shows up too
 	var managed []string
 	if b, err := os.ReadFile(d.peerPaths.AuthorizedKeys[0]); err == nil {
 		managed = peer.ManagedPeers(b)
@@ -41,6 +49,7 @@ func (d *daemon) OwnConfig() any {
 		"authorized_peers": managed, "config_path": d.cfgPath}
 }
 
+// Pairing returns the text the admin pastes on the other server. It holds public keys only.
 func (d *daemon) Pairing() (any, error) {
 	cfg := d.config()
 	pr, err := peer.OwnPairing(d.peerPaths, cfg.ThisServer, cfg.Addresses)
@@ -51,6 +60,7 @@ func (d *daemon) Pairing() (any, error) {
 		"name": pr.Name, "addresses": pr.Addresses}, nil
 }
 
+// Versions lists the saved settings versions, newest first.
 func (d *daemon) Versions() (any, error) {
 	l, err := d.versions.List()
 	if err != nil {
@@ -62,8 +72,11 @@ func (d *daemon) Versions() (any, error) {
 	return map[string]any{"versions": l, "keep": d.config().Backup.KeepVersions, "copy_to": d.config().Backup.CopyTo}, nil
 }
 
+// --- Export: this server's settings as a file ---
+
 const exportKind = "guardian-export/1"
 
+// exportDoc is the downloaded file. The settings hold names of logins, never the logins.
 type exportDoc struct {
 	Kind       string         `json:"kind"`
 	Server     string         `json:"server"`
@@ -79,6 +92,8 @@ type peerPublic struct {
 	Addresses []string `json:"addresses"`
 }
 
+// Export builds the file from the running settings. No secret can be in it: Config has no field for one, and a URL with
+// a password is refused by config.Validate. Proven: config_test.go TestValidateRejectsUnsafeValues (the URL part).
 func (d *daemon) Export() (any, error) {
 	cfg := d.config()
 	doc := exportDoc{Kind: exportKind, Server: cfg.ThisServer, Version: version, ExportedAt: time.Now().UTC(), Config: cfg,
@@ -89,6 +104,11 @@ func (d *daemon) Export() (any, error) {
 	return doc, nil
 }
 
+// --- Actions: one page change at a time ---
+
+// Post runs one action. The API only lets listed names through (api.Actions). actionMu makes changes wait for each
+// other, so two browser tabs can never mix their edits. Mistakes by the user come back as api.UserError (shown on the
+// page); any other error is only logged.
 func (d *daemon) Post(action string, body []byte) (any, error) {
 	d.actionMu.Lock()
 	defer d.actionMu.Unlock()
@@ -147,9 +167,12 @@ func (d *daemon) Post(action string, body []byte) (any, error) {
 		if err := strictJSON(body, &req); err != nil {
 			return nil, err
 		}
+		// Blocks path tricks: the name becomes a file name. Proven: config_test.go TestCredentialNameValidated (the same
+		// check again inside WriteCredential).
 		if !config.ValidID(req.Name) {
 			return nil, api.Userf("invalid credential name")
 		}
+		// only a login some target really uses can be written, so this cannot fill the flash with files (untested)
 		used := false
 		for _, t := range d.config().Targets {
 			used = used || t.Credential == req.Name
@@ -180,11 +203,13 @@ func (d *daemon) Post(action string, body []byte) (any, error) {
 			return nil, api.Userf("that is this server's own pairing string; paste it on the other server")
 		}
 		_, exists := cfg.Peer(pr.Name)
+		// the preview changes nothing; it shows the fingerprints and the exact SSH line that would be added
 		if action == "peer-preview" {
 			return map[string]any{"name": pr.Name, "addresses": pr.Addresses, "host_key_fingerprint": pr.HostKeyFP,
 				"key_fingerprint": pr.KeyFP, "replaces_existing": exists,
 				"line": peer.AuthorizedLine(pr)}, nil
 		}
+		// Stops pairing with a string nobody looked at: the page must send back the fingerprint from the preview. (untested)
 		if req.Fingerprint != pr.HostKeyFP {
 			return nil, api.Userf("host key fingerprint not confirmed; preview again and compare it with the other server")
 		}
@@ -201,6 +226,10 @@ func (d *daemon) Post(action string, body []byte) (any, error) {
 	return nil, api.Userf("unknown action")
 }
 
+// --- Checking what comes in ---
+
+// strictJSON refuses unknown fields, so a misspelled setting is an error and never silently ignored. Only the first
+// JSON value is read.
 func strictJSON(b []byte, v any) error {
 	dec := json.NewDecoder(bytes.NewReader(b))
 	dec.DisallowUnknownFields()
@@ -211,6 +240,8 @@ func strictJSON(b []byte, v any) error {
 }
 
 // unwrapImport accepts an export document or a bare config.
+// It stops a file with a password or private key in it from being saved as settings, where it would reach every version
+// and export. This is a text search for two known shapes, not a full secret scan. (untested)
 func unwrapImport(raw json.RawMessage) ([]byte, error) {
 	var probe struct {
 		Kind   string          `json:"kind"`
@@ -242,15 +273,18 @@ func (d *daemon) incoming(raw []byte, reason string) (*config.Config, error) {
 		return nil, api.Userf("settings not valid: " + clipStr(err.Error(), 200))
 	}
 	cur := d.config()
+	// stops loading another server's settings by mistake; they would poll the wrong hardware from here (untested)
 	if c.ThisServer != cur.ThisServer {
 		return nil, api.Userf(fmt.Sprintf("these settings belong to %q; this server is %q (each server edits only its own settings)", c.ThisServer, cur.ThisServer))
 	}
+	// Stops settings from adding or removing SSH trust, whatever the file says. (untested)
 	c.Peers = cur.Peers
 	if reason != "edit" {
 		c.DR.ScriptsDir, c.DR.PairPeer, c.DR.EvidenceTarget = cur.DR.ScriptsDir, cur.DR.PairPeer, cur.DR.EvidenceTarget
 		c.DR.DRDir = cur.DR.DRDir
 		c.DR.CronFile = cur.DR.CronFile // the schedule switch writes this file (M3b)
 	}
+	// a restored version was already in use on this server, so its addresses are trusted; "import" and "preview" are not
 	if reason != "edit" && reason != "restore" {
 		if err := sameCredentialHosts(cur, c, func(n string) bool { set, _ := config.CredentialInfo(d.pluginDir, n); return set }); err != nil {
 			return nil, err
@@ -265,6 +299,7 @@ func (d *daemon) incoming(raw []byte, reason string) (*config.Config, error) {
 // sameCredentialHosts refuses an imported file that would send a password stored here to another address than today.
 // Proven: actions_test.go TestImportCannotRedirectCredential.
 func sameCredentialHosts(cur, c *config.Config, stored func(string) bool) error {
+	// everything that decides who gets the password, including the TLS pin and the port
 	where := func(t config.Target) string {
 		return fmt.Sprint(t.Type, "|", t.URL, "|", t.Host, "|", t.Port, "|", t.TLSSHA256)
 	}
@@ -278,6 +313,7 @@ func sameCredentialHosts(cur, c *config.Config, stored func(string) bool) error 
 		}
 	}
 	for _, t := range c.Targets {
+		// a stored login that no target uses today has no known address, so it is refused as well
 		if t.Credential != "" && (known[t.Credential] != nil || stored(t.Credential)) && !known[t.Credential][where(t)] {
 			return api.Userf(fmt.Sprintf("target %s would send the saved login %q to another address; change that target on the Settings page instead", t.ID, t.Credential))
 		}
@@ -285,6 +321,7 @@ func sameCredentialHosts(cur, c *config.Config, stored func(string) bool) error 
 	return nil
 }
 
+// preview shows what would change, line by line. Nothing is saved.
 func (d *daemon) preview(raw []byte) (any, error) {
 	c, err := d.incoming(raw, "preview")
 	if err != nil {
@@ -295,6 +332,9 @@ func (d *daemon) preview(raw []byte) (any, error) {
 	return map[string]any{"changes": lineDiff(string(a), string(b)), "peers_kept": true}, nil
 }
 
+// --- Saving ---
+
+// saveFrom checks raw settings and saves them; reason is the word shown in the version list.
 func (d *daemon) saveFrom(raw []byte, reason string) (any, error) {
 	c, err := d.incoming(raw, reason)
 	if err != nil {
@@ -303,6 +343,8 @@ func (d *daemon) saveFrom(raw []byte, reason string) (any, error) {
 	return d.save(c, reason)
 }
 
+// save writes a version and config.json, then switches the daemon over. When config.json cannot be written the old
+// settings stay in use.
 func (d *daemon) save(c *config.Config, reason string) (any, error) {
 	id, err := config.WriteConfig(d.cfgPath, c, d.versions, reason, time.Now())
 	if err != nil && !errors.Is(err, config.ErrCopyFailed) {
@@ -317,15 +359,19 @@ func (d *daemon) save(c *config.Config, reason string) (any, error) {
 	return map[string]any{"ok": true, "version": id, "warning": warn}, nil
 }
 
+// --- Pairing: who may log in here over SSH ---
+
 // addPeer pairs (or re-pairs) a server. On any failure the previous pin and authorized line are put back exactly,
 // so a failed re-pair never breaks a working pairing.
 func (d *daemon) addPeer(pr peer.Pairing) (any, error) {
+	// keep the old state first; undo puts exactly this back
 	prevPin := peer.PinnedKey(d.peerPaths, pr.Name)
 	prevLine := peer.ManagedLine(d.peerPaths.AuthorizedKeys[0], pr.Name)
 	undo := func() {
 		_ = peer.SetAuthorized(d.peerPaths.AuthorizedKeys, pr.Name, prevLine, time.Now())
 		_ = peer.SetPin(d.peerPaths, pr.Name, prevPin)
 	}
+	// the SSH line goes first: if root's key file cannot be edited safely, nothing else has changed yet
 	if err := peer.SetAuthorized(d.peerPaths.AuthorizedKeys, pr.Name, peer.AuthorizedLine(pr), time.Now()); err != nil {
 		return nil, api.Userf("pairing not done (nothing changed): " + err.Error())
 	}
@@ -354,6 +400,7 @@ func (d *daemon) addPeer(pr peer.Pairing) (any, error) {
 // removePeer takes back a peer's access. It also cleans up a line or pin left without a config entry
 // (e.g. after the config fell back to an older version), so root SSH trust can always be removed from the UI.
 func (d *daemon) removePeer(name string) (any, error) {
+	// the name is used to find lines in authorized_keys: only a plain name gets that far (also checked in SetAuthorized)
 	if !config.ValidID(name) {
 		return nil, api.Userf("invalid peer name")
 	}
@@ -389,12 +436,15 @@ func (d *daemon) removePeer(name string) (any, error) {
 	return map[string]any{"ok": true}, nil
 }
 
+// --- Small helpers ---
+
 func (d *daemon) log(format string, a ...any) { logf(format, a...) }
 
 // lineDiff is a small line-based diff for the preview (settings files are short).
 func lineDiff(a, b string) []string {
 	al, bl := strings.Split(a, "\n"), strings.Split(b, "\n")
 	n, m := len(al), len(bl)
+	// longest common subsequence table: lcs[i][j] = how many lines a[i:] and b[j:] have in common, in order
 	lcs := make([][]int, n+1)
 	for i := range lcs {
 		lcs[i] = make([]int, m+1)
@@ -436,6 +486,7 @@ func lineDiff(a, b string) []string {
 	return out
 }
 
+// clipStr cuts long error text to n bytes before it goes to the page.
 func clipStr(s string, n int) string {
 	if len(s) > n {
 		return s[:n]

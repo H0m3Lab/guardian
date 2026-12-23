@@ -1,3 +1,5 @@
+// Tests the certificate pin: the right one connects, a wrong one stops the handshake before the password is sent.
+
 package redfish
 
 import (

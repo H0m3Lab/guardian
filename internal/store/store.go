@@ -14,15 +14,22 @@ import (
 	"github.com/H0m3Lab/guardian/internal/model"
 )
 
+// PowerKeep is how much power history is kept.
 const PowerKeep = 7 * 24 * time.Hour
 
+// nameRe: server and file names become paths here; no "/" means no way out of the data dir. (untested)
 var nameRe = regexp.MustCompile(`^[A-Za-z0-9._-]{1,64}$`)
 
+// --- The store and its folder ---
+
+// Store is one data dir. mu makes the writes of one process wait for each other; it does not protect against another
+// process (schedrun.go takes its own file lock for jobs.jsonl).
 type Store struct {
 	dir string
 	mu  sync.Mutex
 }
 
+// Open makes the sub-folders (root only). The caller checks first that dir itself is there and usable.
 func Open(dir string) (*Store, error) {
 	for _, sub := range []string{"power", "peers"} {
 		if err := os.MkdirAll(filepath.Join(dir, sub), 0o700); err != nil {
@@ -34,13 +41,17 @@ func Open(dir string) (*Store, error) {
 
 func (s *Store) Dir() string { return s.dir }
 
+// --- JSON files: replaced whole ---
+
 // WriteJSON writes name atomically (tmp + fsync + rename).
+// name comes from the program or is a server name the settings accepted; it is not checked again here.
 func (s *Store) WriteJSON(name string, v any) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	return writeAtomic(filepath.Join(s.dir, name), v)
 }
 
+// writeAtomic: a power cut leaves the old file or the new one, never half of one. (untested)
 func writeAtomic(path string, v any) error {
 	b, err := json.MarshalIndent(v, "", " ")
 	if err != nil {
@@ -65,6 +76,7 @@ func writeAtomic(path string, v any) error {
 	return os.Rename(tmp, path)
 }
 
+// ReadJSON reads a file written by WriteJSON. Missing and damaged both come back as an error; callers then start empty.
 func (s *Store) ReadJSON(name string, v any) error {
 	b, err := os.ReadFile(filepath.Join(s.dir, name))
 	if err != nil {
@@ -73,7 +85,10 @@ func (s *Store) ReadJSON(name string, v any) error {
 	return json.Unmarshal(b, v)
 }
 
+// --- Power history: one JSON line per reading ---
+
 // AppendPower adds one sample for server.
+// A name that is not a plain file name is dropped without an error.
 func (s *Store) AppendPower(server string, p model.PowerSample) error {
 	if !nameRe.MatchString(server) {
 		return nil
@@ -91,6 +106,7 @@ func (s *Store) AppendPower(server string, p model.PowerSample) error {
 }
 
 // Power returns the samples for server newer than since.
+// No history yet, or a name that is not a plain file name, gives an empty result.
 func (s *Store) Power(server string, since time.Time) ([]model.PowerSample, error) {
 	if !nameRe.MatchString(server) {
 		return nil, nil
@@ -100,6 +116,7 @@ func (s *Store) Power(server string, since time.Time) ([]model.PowerSample, erro
 	return readPower(filepath.Join(s.dir, "power", server+".jsonl"), since)
 }
 
+// readPower skips damaged lines, such as a last line cut off by a power loss.
 func readPower(path string, since time.Time) ([]model.PowerSample, error) {
 	f, err := os.Open(path)
 	if os.IsNotExist(err) {
@@ -121,6 +138,7 @@ func readPower(path string, since time.Time) ([]model.PowerSample, error) {
 }
 
 // PrunePower rewrites every power file keeping only the last PowerKeep.
+// A file that cannot be read is left as it is.
 func (s *Store) PrunePower(now time.Time) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -146,6 +164,8 @@ func (s *Store) PrunePower(now time.Time) {
 	}
 }
 
+// --- Small logs with a size limit (gate.jsonl, jobs.jsonl) ---
+
 // AppendLine appends one JSON line to name (small logs such as the M2 gate record), capped at maxBytes: when the
 // file is larger, its older half is dropped.
 func (s *Store) AppendLine(name string, v any, maxBytes int64) error {
@@ -162,6 +182,7 @@ func (s *Store) AppendLine(name string, v any, maxBytes int64) error {
 	if fi, err := os.Stat(p); err == nil && fi.Size() > maxBytes {
 		if old, err := os.ReadFile(p); err == nil {
 			keep := old[len(old)/2:]
+			// start at a whole line
 			if i := indexByte(keep, '\n'); i >= 0 {
 				keep = keep[i+1:]
 			}
@@ -177,6 +198,7 @@ func (s *Store) AppendLine(name string, v any, maxBytes int64) error {
 	return err
 }
 
+// indexByte is the position of the first c in b, -1 when there is none.
 func indexByte(b []byte, c byte) int {
 	for i, x := range b {
 		if x == c {

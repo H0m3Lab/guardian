@@ -1,3 +1,10 @@
+// The runner of one DR action (`guardian dr-run <id>`). The daemon starts it in its own session, so a daemon restart or
+// a closed browser never stops a promote or demote halfway.
+//
+// Reads the run spec in RAM (deleted at once), the settings and the DR scripts. Runs one script as root. Writes the
+// history and a shortened output on the flash, the full redacted output in RAM, and renews the DR locks. Untrusted input:
+// the script's output, which can hold passwords.
+
 package main
 
 import (
@@ -22,9 +29,15 @@ import (
 
 func peerPathsFor(cfgPath string) peer.Paths { return peer.DefaultPaths(filepath.Dir(cfgPath)) }
 
+// --- The run, from spec to result ---
+
 // drRun is the detached runner of one DR action (`guardian dr-run <id>`, started by the daemon with setsid).
-// It owns the script process: this server's lock lives exactly as long as this process.
+// It owns the script process: this server's lock lives as long as this process or the script it started.
+// Exit 0 = the script ran to its end (its own exit code is in the history); 1 or 2 = it was not run.
+// Exit codes Guardian itself writes to the history: 95 lost track of the script, 96 could not start it, 97 script
+// check failed, 98 not a valid action or lock lost.
 func drRun(cfgPath string, args []string) int {
+	// the id becomes part of file names: only the exact shape passes (untested)
 	if len(args) != 1 || !runIDRE.MatchString(args[0]) {
 		return 2
 	}
@@ -48,6 +61,7 @@ func drRun(cfgPath string, args []string) int {
 	lock := drLock(cfg)
 	ctx := context.Background()
 	peerM := peerLockMember{ctx: ctx, cfg: cfg, paths: peerPathsFor(cfgPath)}
+	// a peer lock that cannot be given back is only logged: it expires there and then shows as stale
 	releaseAll := func() {
 		if spec.PeerLock {
 			if err := peerM.Release(id); err != nil {
@@ -56,6 +70,7 @@ func drRun(cfgPath string, args []string) int {
 		}
 		_ = lock.Release(id, cfg.ThisServer)
 	}
+	// one "finished" line per run; without it the page shows the outcome as unknown
 	finish := func(start time.Time, exit int, extra func(*dr.Record)) {
 		r := dr.Record{ID: id, Event: "finished", Server: cfg.ThisServer, Request: spec.Request, At: time.Now().UTC(),
 			Exit: &exit, Seconds: int(time.Since(start).Seconds())}
@@ -66,6 +81,7 @@ func drRun(cfgPath string, args []string) int {
 			appendLog("dr-run %s: history: %v", id, err)
 		}
 	}
+	// built again from the fixed words, never taken from the spec as a command. Proven: drrun_test.go TestArgvOnlyFromEnum
 	script, argv, err := Argv(spec.Request, spec.NoSync)
 	start := time.Now()
 	pid := os.Getpid()
@@ -83,12 +99,16 @@ func drRun(cfgPath string, args []string) int {
 		releaseAll()
 		return 1
 	}
+	// From here the lock lives as long as this process, not until a time.
+	// Proven: drlock_test.go TestLocalRunnerHoldsWhileAlive.
 	if err := lock.AttachRunner(id, cfg.ThisServer, pid, pst); err != nil {
 		finish(start, 98, func(r *dr.Record) { r.Tail = []string{"lock lost before start: " + err.Error()} })
 		releaseAll()
 		return 1
 	}
 	// the files that run now must be the files that were checked
+	// Stops a script swapped after the preview, or one that others can write. Proven: store_test.go TestCheckScripts (the
+	// file check; the comparison with the preview: untested).
 	if h, err := dr.CheckScripts(cfg.DR.ScriptsDir); err != nil || !dr.HashesEqual(h, spec.Hashes) {
 		why := "the DR scripts changed between the preview and the start; nothing was run"
 		if err != nil {
@@ -99,6 +119,7 @@ func drRun(cfgPath string, args []string) int {
 		return 1
 	}
 
+	// --- Output: hide secrets first, then keep and show ---
 	red := dr.NewRedactor(dr.EnvSecrets(spec.SecretDirs))
 	capped := &dr.Capped{Head: 64 << 10, Tail: 192 << 10}
 	_ = os.MkdirAll(drRAMLogDir, 0o700)
@@ -107,6 +128,9 @@ func drRun(cfgPath string, args []string) int {
 	_ = os.MkdirAll(filepath.Dir(flashLog), 0o700)
 	var mu sync.Mutex
 	stillAnswers := false
+	// Every line goes through here, so the log, the history and the page only get filtered text. The one unfiltered copy is
+	// the root-only .raw file below, deleted when the run ends.
+	// Proven: redact_test.go TestRedactorHidesCredentialShapes (the filter; that every line passes: untested)
 	emit := func(line string) {
 		line = red.Line(line)
 		mu.Lock()
@@ -119,6 +143,7 @@ func drRun(cfgPath string, args []string) int {
 			fmt.Fprintln(ramLog, line)
 		}
 	}
+	// the flash copy is small and replaced by rename, so a power cut leaves the previous copy
 	saveFlash := func() {
 		mu.Lock()
 		s := capped.String()
@@ -133,6 +158,7 @@ func drRun(cfgPath string, args []string) int {
 		emit("[guardian] note: " + n)
 	}
 
+	// --- Start the script ---
 	cmd := exec.Command(filepath.Join(cfg.DR.ScriptsDir, script), argv...)
 	cmd.Dir = "/"
 	cmd.Env = childEnv
@@ -160,12 +186,15 @@ func drRun(cfgPath string, args []string) int {
 		return 1
 	}
 	pw.Close()
+	// The script itself keeps the lock too, so a killed runner does not free it under a running promote.
+	// Proven: drlock_test.go TestScriptGroupHoldsAfterRunnerDies.
 	groupStart, ok := drlock.ProcStart(cmd.Process.Pid)
 	if !ok {
 		emit("[guardian] note: could not read the script's start time; the lock follows the runner only")
 	} else if err := lock.AttachGroup(id, cfg.ThisServer, cmd.Process.Pid, groupStart); err != nil {
 		emit("[guardian] note: could not record the script on the lock: " + err.Error())
 	}
+	// --- While it runs: flash copy, lock renewal, reading the output ---
 	done := make(chan struct{})
 	go func() { // flash copy of the output every 15 s, peer lease renewed every minute
 		flash := time.NewTicker(15 * time.Second)
@@ -193,6 +222,7 @@ func drRun(cfgPath string, args []string) int {
 			}
 		}
 	}()
+	// drainUntil is safe to read in the goroutine because closing exited comes after it is set
 	exited := make(chan struct{})
 	var drainUntil time.Time // set before exited is closed
 	followed := make(chan struct{})
@@ -243,6 +273,7 @@ func drRun(cfgPath string, args []string) int {
 	close(exited)
 	<-followed
 	close(done)
+	// --- Result: exit code, state of both servers, history, locks ---
 	exit := 0
 	var ee *exec.ExitError
 	if errors.As(werr, &ee) {
@@ -254,6 +285,7 @@ func drRun(cfgPath string, args []string) int {
 	} else if werr != nil {
 		exit = 95
 	}
+	// the hashes after the run show whether the scripts changed while it ran
 	endHashes, _ := dr.CheckScripts(cfg.DR.ScriptsDir)
 	var after []string
 	if spec.Request.Action == dr.Promote || spec.Request.Action == dr.Demote { // always: success can hide a stopped app
@@ -278,7 +310,9 @@ func drRun(cfgPath string, args []string) int {
 	return 0
 }
 
-// stateAfter re-reads both servers after a failed promote/demote, so a failure that stopped services is visible
+// --- State of both servers afterwards ---
+
+// stateAfter re-reads both servers after every promote/demote, so services that ended up stopped are visible
 // (SRE-F5: demote.sh stops every app before its final sync).
 func stateAfter(ctx context.Context, cfg *config.Config, paths peer.Paths) []string {
 	line := func(m MemberFacts) string {

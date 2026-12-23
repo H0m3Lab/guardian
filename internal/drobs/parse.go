@@ -1,3 +1,7 @@
+// parse.go: reads the DR scripts' text files: settings, cron schedule and the standby-check log.
+// Called by facts.go and by cmd/guardian (settings, app folders, log tails). It only parses text; no shell ever runs
+// it. Untrusted: everything in those files.
+
 // Package drobs is the read-only replication/DR observer (M2, Phase A). It reads what the existing DR scripts
 // leave behind — role files, their settings, the cron schedule, state files, logs — and ZFS/zpool facts through
 // `list`/`get` only. It never writes, never runs a DR script, and never changes a schedule.
@@ -16,6 +20,8 @@ import (
 	"strings"
 	"time"
 )
+
+// --- Script settings: plain assignments, never executed ---
 
 // LibVars are the settings the observer needs from the scripts' shared lib. Only simple assignments are used;
 // anything computed (command substitution, functions) is reported as not parsed, never guessed.
@@ -39,6 +45,8 @@ func ProjectDirs(v map[string]string) []string {
 var assignRe = regexp.MustCompile(`^([A-Z_][A-Z0-9_]*)=(.*)$`)
 
 // ParseLib reads `VAR=value` lines. $VAR / ${VAR} references to variables already parsed are expanded.
+// Names outside LibVars are dropped, so a password in the same file never reaches peers or the page. Proven:
+// drobs_test.go TestLibSecretsNeverLeaveTheServer.
 func ParseLib(text string) (vars map[string]string, unparsed []string) {
 	vars = map[string]string{}
 	want := map[string]bool{}
@@ -69,6 +77,8 @@ func ParseLib(text string) (vars map[string]string, unparsed []string) {
 }
 
 // shellValue handles: plain words, "double quoted" with $VAR expansion, 'single quoted', and a trailing # comment.
+// false means it is not a plain value: command substitution, an unknown variable, a second word or a shell operator.
+// Proven: drobs_test.go TestParseLibSimpleAssignmentsOnly.
 func shellValue(s string, vars map[string]string) (string, bool) {
 	var b strings.Builder
 	inD, inS := false, false
@@ -139,6 +149,8 @@ func contains(xs []string, x string) bool {
 	return false
 }
 
+// --- DR schedule: cron lines ---
+
 // CronJob is one line of the DR schedule file.
 type CronJob struct {
 	Spec    string `json:"spec"`              // "*/15 * * * *"
@@ -150,7 +162,7 @@ type CronJob struct {
 	sched   *schedule
 }
 
-// Next run after t (zero when the spec is not understood).
+// Next run after t (zero when the spec is not understood or nothing runs within 8 days).
 func (j CronJob) Next(t time.Time) time.Time {
 	if j.sched == nil {
 		return time.Time{}
@@ -167,6 +179,7 @@ func (j CronJob) Prev(t time.Time) time.Time {
 }
 
 // ParseCron reads a crontab-style file (5 fields + command; comments and blank lines skipped).
+// Proven: drobs_test.go TestCronParseNextPrev.
 func ParseCron(text string) []CronJob {
 	var jobs []CronJob
 	sc := bufio.NewScanner(strings.NewReader(text))
@@ -209,11 +222,13 @@ func ParseCron(text string) []CronJob {
 	return jobs
 }
 
+// schedule holds the allowed values of the five cron fields. domStar and dowStar: that field is a plain "*".
 type schedule struct {
 	min, hour, dom, mon, dow [61]bool
 	domStar, dowStar         bool
 }
 
+// parseSchedule reads the five time fields of a cron line; one bad field makes the whole line an error.
 func parseSchedule(f []string) (*schedule, error) {
 	s := &schedule{}
 	sets := []struct {
@@ -225,6 +240,7 @@ func parseSchedule(f []string) (*schedule, error) {
 			return nil, fmt.Errorf("cron field %q: %v", field, err)
 		}
 	}
+	// Both 0 and 7 mean Sunday.
 	if s.dow[7] {
 		s.dow[0] = true
 	}
@@ -232,6 +248,7 @@ func parseSchedule(f []string) (*schedule, error) {
 	return s, nil
 }
 
+// parseField marks the values of one field: "*", a number, a range or a comma list, each with an optional /step.
 func parseField(field string, arr *[61]bool, lo, hi int) error {
 	for _, part := range strings.Split(field, ",") {
 		step := 1
@@ -273,6 +290,7 @@ func parseField(field string, arr *[61]bool, lo, hi int) error {
 	return nil
 }
 
+// match reports whether a cron line runs in the minute t.
 func (s *schedule) match(t time.Time) bool {
 	if !s.min[t.Minute()] || !s.hour[t.Hour()] || !s.mon[int(t.Month())] {
 		return false
@@ -289,6 +307,8 @@ func (s *schedule) match(t time.Time) bool {
 	return d || w // cron: either matches when both are restricted
 }
 
+// next looks ahead minute by minute, at most 8 days, so a date that never comes ends the search. Proven:
+// drobs_test.go TestCronParseNextPrev.
 func (s *schedule) next(t time.Time) time.Time {
 	c := t.Truncate(time.Minute).Add(time.Minute)
 	for i := 0; i < 8*24*60; i++ {
@@ -300,6 +320,7 @@ func (s *schedule) next(t time.Time) time.Time {
 	return time.Time{}
 }
 
+// prev looks back in the same way, starting with the minute of t itself.
 func (s *schedule) prev(t time.Time) time.Time {
 	c := t.Truncate(time.Minute)
 	for i := 0; i < 8*24*60; i++ {
@@ -310,6 +331,8 @@ func (s *schedule) prev(t time.Time) time.Time {
 	}
 	return time.Time{}
 }
+
+// --- standby-check.sh log ---
 
 // CheckResult is the last run of standby-check.sh as its log shows it.
 type CheckResult struct {
@@ -323,6 +346,7 @@ type CheckResult struct {
 var checkHead = regexp.MustCompile(`^(\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}) === standby-check on (\S+), role (\S+)`)
 
 // ParseCheckLog finds the last complete-or-running standby-check run in a log tail.
+// nil when there is none. Proven: drobs_test.go TestParseCheckLogTakesLastRun.
 func ParseCheckLog(text string, loc *time.Location) *CheckResult {
 	lines := strings.Split(text, "\n")
 	start := -1
@@ -339,6 +363,7 @@ func ParseCheckLog(text string, loc *time.Location) *CheckResult {
 	at, _ := time.ParseInLocation("2006-01-02 15:04:05", m[1], loc)
 	r := &CheckResult{At: at, Role: m[3], Problems: []string{}}
 	for _, l := range lines[start+1:] {
+		// Skip the date, the time and a space (20 characters) in front of each message.
 		if len(l) < 20 {
 			continue
 		}
@@ -379,13 +404,15 @@ func ReadTail(path string, max int64) (string, error) {
 
 // --- Settings from dr.conf (generic DR scripts) ---------------------------------------------------------------------
 // The generic DR scripts keep their settings in <dr dir>/dr.conf (KEY="value" lines) instead of standby-lib.sh. The
-// observer reads the same file with the same allowlist (only LibVars leave this function, so a secret written into
-// dr.conf never reaches peers or the UI) and fills in the defaults the scripts use. Proven: drobs_test.go
-// TestLibFromConf*.
+// observer reads the same file with the same allowlist (only LibVars and PROJECTS leave this function, so a secret in
+// dr.conf never reaches peers or the UI) and fills in the defaults the scripts use. Proven: conf_test.go
+// TestLibFromConfDefaultsAndAllowlist.
 
+// projectsRe finds the optional PROJECTS setting, an absolute path.
 var projectsRe = regexp.MustCompile(`(?m)^PROJECTS="?(/[A-Za-z0-9_./-]+)"?\s*(?:#.*)?$`)
 
 // LibFromConf returns the same variables ParseLib gives for standby-lib.sh, read from dr.conf.
+// Proven: conf_test.go TestLibFromConfDefaultsAndAllowlist, TestLibFromConfStateNotFromFile.
 func LibFromConf(conf, scriptsDir, drDir string) (vars map[string]string, unparsed []string) {
 	vars, _ = ParseLib(conf)
 	if m := projectsRe.FindStringSubmatch(conf); m != nil { // optional, so not one of the LibVars that must be there
@@ -418,6 +445,7 @@ func LibFromConf(conf, scriptsDir, drDir string) (vars map[string]string, unpars
 
 // ReadLib returns the DR script settings: dr.conf in the DR folder when it exists (generic scripts), otherwise the
 // assignments in standby-lib.sh (older script sets). src names the file that was used.
+// Proven: conf_test.go TestReadLibPrefersConfThenLib.
 func ReadLib(root, scriptsDir, drDir string) (vars map[string]string, unparsed []string, src string, err error) {
 	if b, e := os.ReadFile(filepath.Join(root, drDir, "dr.conf")); e == nil && drDir != "" {
 		v, u := LibFromConf(string(b), scriptsDir, drDir)

@@ -1,5 +1,5 @@
 #!/bin/bash
-# Proves two safety claims of the DR scripts with fake commands (no Unraid, no ZFS, any user):
+# Proves four safety claims of the DR scripts with fake commands (no Unraid, no ZFS):
 #  1. an answer from the other server that hides a command (in a place where a number is expected) is never run;
 #  2. the config export holds only the files promote.sh needs: no passwords, keys, credentials or plugin settings.
 #  3. PROMOTE_HOOK must be a file only root can change.
@@ -7,6 +7,7 @@
 # Parts 3 and 4 need root and write under /mnt/pool1: for CI or a throwaway container, never an Unraid server. usage: bash tests/dr-safety.sh   (needs rsync)
 set -u
 [ ! -e /etc/unraid-version ] && [ ! -e /boot/config ] || { echo "do not run this on an Unraid server"; exit 1; }
+# --- Set-up: temp folders for the settings and the flash, valid dr.conf --------------------------------------------------
 D=$(cd "$(dirname "$0")/../dr-scripts" && pwd)
 T=$(mktemp -d); trap 'rm -rf "$T"' EXIT
 mkdir -p "$T/bin" "$T/hl" "$T/flash"
@@ -51,6 +52,7 @@ else echo "SKIP  PROMOTE_HOOK checks need root"; fi
 if [ "$(id -u)" = 0 ] && [ ! -e /mnt/pool1 ]; then
   trap 'rm -rf "$T" /mnt/pool1' EXIT
   B=$T/bin; C=$T/calls; mkdir -p /mnt/pool1/backups "$T/ds"
+  # fake <command> <body>: a stand-in on PATH; the zfs and virsh ones also log every call in $C
   fake() { printf '#!/bin/bash\n%s\n' "$2" > "$B/$1"; chmod +x "$B/$1"; }
   for c in sleep ip sysctl arping ping mbuffer pgrep qemu-img numfmt; do fake $c 'exit 1'; done
   fake arping "exit \$(cat $T/arping 2>/dev/null || echo 0)"
@@ -66,10 +68,12 @@ esac; exit 0"
   fake docker 'exit 1'
   fake virsh "echo \"virsh|\$1|\${@: -1}\" >> $C
 case \$1 in list) [ -e $T/vms-off ] || cat $T/vms;; dumpxml) [ \"\${@: -1}\" = Broken ] && exit 1; echo '<domain/>';; destroy) [ -e $T/vm-stuck ] || touch $T/vms-off;; esac; exit 0"
+  # run <script> [options]: sets $out (its output) and $rc (its exit code); role <this server> <peer>: sets both roles
   run() { : > "$C"; out=$(bash "$D/$1" "${@:2}" 2>&1); rc=$?; }
   role() { echo "$1" > "$T/hl/role"; echo "$2" > "$T/peer-role"; }
   O=/mnt/pool1/backups/standby
 
+  # the drill: only its own clone dataset may be destroyed
   role standby primary; touch "$T/ds/pool1_verify"
   run standby-verify.sh
   [ $rc != 0 ] && ! grep -q "zfs destroy" "$C" && ok "drill leaves a dataset named verify that is not its own" || fail "drill and foreign verify dataset: rc=$rc $(grep destroy "$C")"
@@ -78,11 +82,13 @@ case \$1 in list) [ -e $T/vms-off ] || cat $T/vms;; dumpxml) [ \"\${@: -1}\" = B
   grep -q "zfs destroy -r pool1/verify" "$C" && ok "drill removes its own leftover" || fail "own leftover kept"
   rm -rf /boot/config "$T/ds/pool1_verify"
 
+  # the config export: VM names with spaces, a VM that cannot be read
   role primary standby; printf 'Win 10\nBroken\n' > "$T/vms"; mkdir -p $O/vm; echo last-good > $O/vm/Broken.xml; echo x > $O/vm/Gone.xml
   mkdir -p /etc/libvirt/qemu/nvram; run sync-config.sh
   [ -s "$O/vm/Win 10.xml" ] && [ ! -e $O/vm/Win.xml ] && ok "VM name with a space exported" || fail "VM export: $(ls $O/vm)"
   [ $rc != 0 ] && [ "$(cat $O/vm/Broken.xml)" = last-good ] && [ ! -e $O/vm/Gone.xml ] && [ ! -e $O/state/sync-ok ] && ok "failed VM export: last good copy kept, export counts as failed" || fail "failed VM export overlooked: rc=$rc $(ls $O/vm)"
 
+  # demote: stops nothing when it cannot finish, and never goes on while a VM still runs
   run demote.sh
   [ $rc != 0 ] && [ "$(cat "$T/hl/role")" = primary ] && grep -q "config export FAILED" <<< "$out" && ! grep -q "virsh|shutdown" "$C" && ok "demote with a broken config export stops nothing" || fail "demote went on: rc=$rc"
   rm -f "$T/vms-off"; touch "$T/vm-stuck"; run demote.sh --no-final-sync
@@ -91,11 +97,13 @@ case \$1 in list) [ -e $T/vms-off ] || cat $T/vms;; dumpxml) [ \"\${@: -1}\" = B
   role primary fenced; run demote.sh
   [ $rc != 0 ] && ! grep -q "virsh|shutdown" "$C" && ok "demote without a standby stops nothing" || fail "demote stopped things first"
 
+  # replication: "skipped" is fine for the schedule, not for demote.sh
   role primary standby; fake flock 'exit 1'
   run replicate.sh frequent --wait; [ $rc != 0 ] && ok "a final replication that could not start counts as failed" || fail "skipped replication reported as done"
   run replicate.sh frequent; [ $rc = 0 ] && ok "a scheduled one is just skipped" || fail "scheduled run: rc=$rc"
   rm "$B/flock"
 
+  # promote: only on complete copies, and only when the service IP can be checked
   role standby primary; for d in appdata backups system; do echo snap > "$T/ds/pool1_$d"; done
   mkdir -p $O/images; for f in $O/flash/docker.cfg $O/flash/domain.cfg $O/images/manifest.tsv; do echo x > $f; done
   run promote.sh --emergency --dry-run; [ $rc = 0 ] && ok "emergency dry run passes on a complete copy" || fail "dry run: $out"
@@ -109,6 +117,7 @@ case \$1 in list) [ -e $T/vms-off ] || cat $T/vms;; dumpxml) [ \"\${@: -1}\" = B
   echo 2 > "$T/arping"; run promote.sh --emergency --dry-run
   [ $rc != 0 ] && grep -q "could not check" <<< "$out" && ok "promote refuses when the service IP cannot be checked" || fail "arping broken: rc=$rc"
 
+  # seed: an incomplete copy on the peer is reported, never skipped or destroyed
   role primary standby; : > "$T/ds/pool1_appdata"; run seed.sh
   [ $rc != 0 ] && grep -q "appdata FAILED" <<< "$out" && ! grep -q "zfs snapshot\|zfs destroy" "$C" && ok "seed reports a half-received dataset and touches nothing" || fail "seed: rc=$rc"
   # one dataset whose child exists here with a copy but not on the peer

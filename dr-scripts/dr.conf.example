@@ -2,6 +2,8 @@
 # Read line by line, never executed. The DR scripts refuse to run while a value is missing, malformed or still an
 # example below (192.0.2.x addresses, pool "tank").
 
+# Lines are KEY="value"; an unknown key is refused. The checks are in standby-lib.sh (load_conf).
+
 # ZFS pool that holds the replicated datasets (the same pool name on both servers)
 POOL="tank"
 # datasets replicated every 15 minutes, and nightly (names under POOL, space separated)

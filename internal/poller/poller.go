@@ -1,5 +1,8 @@
 // Package poller runs one loop per hardware target this instance polls, keeps the latest status in memory,
 // and derives stale/unreachable states. It never retries aggressively (BMCs are slow and lock out on errors).
+//
+// Started by the daemon (a new Poller after every settings change) and by `guardian poll-once`. Reads the BMCs, this
+// host's own disks and pools, and the .cred files; writes nothing to disk itself (the daemon saves Snapshot).
 package poller
 
 import (
@@ -18,11 +21,15 @@ import (
 	"github.com/H0m3Lab/guardian/internal/redfish"
 )
 
+// --- Types and start-up ---------------------------------------------------------------------------------------
+
 // BIOS attributes compared between servers (drift). Missing ones are skipped.
 var BiosKeys = []string{"SysProfile", "BootMode", "BootSeqRetry", "ProcCStates", "ProcC1E", "LogicalProc", "ProcVirtualization", "SriovGlobalEnable", "MemOpMode", "AcPwrRcvry", "InternalSdCard", "Usb3Setting"}
 
+// PowerSink receives one power reading per successful poll; the daemon adds it to the power history.
 type PowerSink func(server string, s model.PowerSample)
 
+// Poller holds the latest state of every target. mu guards the four maps; cfg never changes after New.
 type Poller struct {
 	cfg     *config.Config
 	credDir string
@@ -36,6 +43,7 @@ type Poller struct {
 	inv     map[string][]model.Item        // firmware/bios from the daily pass
 }
 
+// New prepares a poller; nothing is read until Run or PollOnce. onPower may be nil.
 func New(cfg *config.Config, credDir string, onPower PowerSink) *Poller {
 	return &Poller{cfg: cfg, credDir: credDir, onPower: onPower, now: time.Now,
 		targets: map[string]*model.TargetStatus{}, server: map[string]string{},
@@ -43,6 +51,7 @@ func New(cfg *config.Config, credDir string, onPower PowerSink) *Poller {
 }
 
 // Restore seeds the in-memory state from the last saved snapshot (so a restart shows "stale", not "unknown").
+// Proven: passes_test.go TestRestoreKeepsSlowPassItemsAndEarlyPublishRecordsPowerOnce
 func (p *Poller) Restore(ts []model.TargetStatus) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
@@ -64,6 +73,8 @@ func (p *Poller) Restore(ts []model.TargetStatus) {
 	}
 }
 
+// Run starts one loop per target and returns when ctx has ended and every loop has stopped. One loop per target means
+// a slow BMC never delays the others.
 func (p *Poller) Run(ctx context.Context) {
 	var wg sync.WaitGroup
 	for _, t := range p.cfg.Targets {
@@ -80,17 +91,21 @@ func (p *Poller) Run(ctx context.Context) {
 	wg.Wait()
 }
 
+// --- One target's loop ----------------------------------------------------------------------------------------
+
 // passTimes remembers when each slower pass last SUCCEEDED (zero = never).
 type passTimes struct{ events, storage, inventory time.Time }
 
 // passResult reports which slower passes succeeded in one poll.
 type passResult struct{ events, storage, inventory bool }
 
+// loop polls one target until ctx ends. Sensors are read every time; the slower passes only when they are due.
 func (p *Poller) loop(ctx context.Context, server string, t config.Target) {
 	sensorsEvery := p.cfg.Interval("sensors")
 	eventsEvery := p.cfg.Interval("events")
 	invEvery := p.cfg.Interval("inventory")
 	var ok passTimes
+	// kept between polls: discovered Redfish paths, last event record read (IPMI), event list, sensor names
 	var paths *redfish.Paths
 	var selFrom uint16
 	var events []model.Event
@@ -105,6 +120,8 @@ func (p *Poller) loop(ctx context.Context, server string, t config.Target) {
 
 	for {
 		start := p.now()
+		// Storage and event log are read together, as soon as either is due. A failed pass keeps its old time, so it is
+		// tried again at the next poll. IPMI targets have no storage pass, so for them this is true at every poll.
 		doEvents := start.Sub(ok.events) >= eventsEvery || start.Sub(ok.storage) >= eventsEvery
 		doInv := start.Sub(ok.inventory) >= invEvery
 		st := model.TargetStatus{TargetID: t.ID, Kind: t.Type, PolledBy: p.cfg.ThisServer, LastAttempt: start}
@@ -131,6 +148,7 @@ func (p *Poller) loop(ctx context.Context, server string, t config.Target) {
 		if ctx.Err() != nil {
 			return // shutting down: an interrupted poll is not a hardware failure, record nothing
 		}
+		// only a pass that worked moves its time forward
 		if res.events {
 			ok.events = start
 		}
@@ -140,11 +158,13 @@ func (p *Poller) loop(ctx context.Context, server string, t config.Target) {
 		if res.inventory {
 			ok.inventory = start
 		}
+		// a failed poll keeps the notes of the last good one (see store)
 		if err == nil {
 			st.Notes = passNotes(t.Type, ok, start, started, eventsEvery, invEvery)
 		}
 		p.store(server, t, st, items, events, eventsTotal, err)
 
+		// the next poll is due one interval after this one started, or at once when this one took longer
 		select {
 		case <-ctx.Done():
 			return
@@ -155,6 +175,7 @@ func (p *Poller) loop(ctx context.Context, server string, t config.Target) {
 
 // passNotes: a slower pass that has not succeeded for 3 of its intervals is a visible gap, never silent.
 // A pass never read since the daemon started counts from the start (its first read may still be running).
+// Proven: passes_test.go TestSlowPassGapsAreVisible
 func passNotes(kind string, ok passTimes, now, started time.Time, eventsEvery, invEvery time.Duration) []string {
 	var n []string
 	check := func(what string, last time.Time, every time.Duration) {
@@ -180,6 +201,8 @@ func passNotes(kind string, ok passTimes, now, started time.Time, eventsEvery, i
 	}
 	return n
 }
+
+// --- One-off poll and access for the daemon -------------------------------------------------------------------
 
 // PollOnce runs every pass (sensors, events, storage, inventory) for one target once and returns the result.
 // Used by `guardian poll-once` to compare readings against vendor tools.
@@ -234,6 +257,8 @@ func (p *Poller) Server(targetID string) string {
 	return p.server[targetID]
 }
 
+// --- Redfish poll ---------------------------------------------------------------------------------------------
+
 // Per-pass time limits: iDRAC8 answers in 3-6 s per request, so the passes get room of their own and a slow
 // storage or inventory read can never eat the sensor pass (or silently count as done).
 const (
@@ -242,9 +267,13 @@ const (
 	inventoryBudget = 600 * time.Second
 )
 
+// pollRedfish runs the sensor pass and, when asked, the slower passes. Only a failed sensor pass is an error; a failed
+// slower pass is logged, keeps its previous items and is reported through passResult. early (may be nil) gets the
+// sensor items, plus the previous slower items, before the slower passes start.
 func (p *Poller) pollRedfish(ctx context.Context, t config.Target, paths **redfish.Paths, st *model.TargetStatus,
 	doEvents, doInv bool, events *[]model.Event, total *int, early func([]model.Item)) ([]model.Item, passResult, error) {
 	var res passResult
+	// the password is read again at every poll and is not kept in the Poller
 	cr, err := config.LoadCredential(p.credDir, t.Credential)
 	if err != nil {
 		return nil, res, err
@@ -255,6 +284,7 @@ func (p *Poller) pollRedfish(ctx context.Context, t config.Target, paths **redfi
 	}
 	sctx, cancel := context.WithTimeout(ctx, sensorsBudget)
 	defer cancel()
+	// the paths are looked up once and then reused: every request to an old BMC costs seconds
 	if *paths == nil {
 		pp, err := redfish.Discover(sctx, c)
 		if err != nil {
@@ -274,6 +304,7 @@ func (p *Poller) pollRedfish(ctx context.Context, t config.Target, paths **redfi
 		p.mu.RUnlock()
 		early(pre)
 	}
+	// storage and event log, each with its own time limit
 	if doEvents {
 		ectx, ecancel := context.WithTimeout(ctx, slowPassBudget)
 		if s, err := redfish.CollectStorage(ectx, c, **paths, t.ID, now); err == nil {
@@ -294,6 +325,7 @@ func (p *Poller) pollRedfish(ctx context.Context, t config.Target, paths **redfi
 		}
 		ecancel()
 	}
+	// firmware and BIOS
 	if doInv {
 		ictx, icancel := context.WithTimeout(ctx, inventoryBudget)
 		if inv, err := redfish.CollectInventory(ictx, c, **paths, t.ID, now, BiosKeys); err == nil {
@@ -313,6 +345,8 @@ func (p *Poller) pollRedfish(ctx context.Context, t config.Target, paths **redfi
 	return items, res, nil
 }
 
+// pollIPMI reads one IPMI target over the local device or the network. Only a failed connection or sensor read is an
+// error; power state, power draw and event log are extras that may be missing.
 func (p *Poller) pollIPMI(ctx context.Context, server string, t config.Target, st *model.TargetStatus, doEvents bool,
 	selFrom *uint16, events *[]model.Event, total *int, names *map[uint8]string) ([]model.Item, passResult, error) {
 	var res passResult
@@ -339,6 +373,7 @@ func (p *Poller) pollIPMI(ctx context.Context, server string, t config.Target, s
 		return nil, res, err
 	}
 	*names = nm
+	// chassis power state, and an item when the chassis reports a power fault
 	if on, extra, err := k.PowerOn(sctx); err == nil {
 		st.PowerOn = on
 		for i := range extra {
@@ -351,6 +386,7 @@ func (p *Poller) pollIPMI(ctx context.Context, server string, t config.Target, s
 	}
 	if doEvents {
 		ectx, ecancel := context.WithTimeout(ctx, slowPassBudget)
+		// only records from the last one seen are read; mergeEvents joins them with the list kept so far
 		ev, last, n, err := k.Events(ectx, *selFrom, *names)
 		ecancel()
 		if err == nil {
@@ -370,6 +406,7 @@ func (p *Poller) pollIPMI(ctx context.Context, server string, t config.Target, s
 	return items, res, nil
 }
 
+// mergeEvents joins two event lists without doubles (by record id), newest first, at most max entries.
 func mergeEvents(newer, older []model.Event, max int) []model.Event {
 	seen := map[string]bool{}
 	var out []model.Event
@@ -386,6 +423,8 @@ func mergeEvents(newer, older []model.Event, max int) []model.Event {
 	}
 	return out
 }
+
+// --- Storing a result -----------------------------------------------------------------------------------------
 
 // store records one poll. On failure the previous items are kept (shown as unreachable/stale, never ok).
 func (p *Poller) store(server string, t config.Target, st model.TargetStatus, items []model.Item, events []model.Event, total int, err error) {
@@ -416,8 +455,11 @@ func (p *Poller) store(server string, t config.Target, st model.TargetStatus, it
 	p.targets[t.ID] = &st
 }
 
+// --- Rules for states and summaries ---------------------------------------------------------------------------
+
 // RollUp is the worst item state. Items the vendor reports without any health value (Unknown) are shown
 // as "not reported" but do not drag the target down: only ok/warning/critical count.
+// Proven: poller_test.go TestRollUpIgnoresNotReportedAndPowerPrefersTotal
 func RollUp(items []model.Item) model.State {
 	s := model.OK
 	for _, it := range items {
@@ -431,6 +473,7 @@ func RollUp(items []model.Item) model.State {
 
 // PowerDraw returns the whole-system power reading: the item named "Power draw" (Redfish PowerControl /
 // IPMI DCMI), never a single PSU input sensor; falls back to nil.
+// Proven: poller_test.go TestRollUpIgnoresNotReportedAndPowerPrefersTotal
 func PowerDraw(items []model.Item) *float64 {
 	for _, it := range items {
 		if it.Kind == "power" && it.Name == "Power draw" && it.Value != nil {
@@ -442,6 +485,7 @@ func PowerDraw(items []model.Item) *float64 {
 }
 
 // Targets returns a copy of the current target states with staleness applied at read time.
+// The result is grouped by server name. Targets that are no longer in the settings are left out.
 func (p *Poller) Targets() map[string][]model.TargetStatus {
 	p.mu.RLock()
 	defer p.mu.RUnlock()
@@ -461,6 +505,7 @@ func (p *Poller) Targets() map[string][]model.TargetStatus {
 }
 
 // ApplyStaleness: a target whose last good read is too old is STALE even if its last data looked fine.
+// Proven: poller_test.go TestStaleAndUnreachableNeverOK
 func ApplyStaleness(t model.TargetStatus, now time.Time, limit time.Duration) model.State {
 	if t.LastSuccess.IsZero() {
 		if t.State == model.Unreachable {
@@ -478,6 +523,8 @@ func ApplyStaleness(t model.TargetStatus, now time.Time, limit time.Duration) mo
 }
 
 // Summarise builds the per-server status from its targets.
+// The summary line names the most important problem (critical ones first) and counts the rest. Power from a target that
+// is stale or unreachable is not used. Proven for stale: poller_test.go TestSummaryPutsCriticalFirstAndHidesStalePower
 func Summarise(server string, ts []model.TargetStatus, now time.Time) model.ServerStatus {
 	s := model.ServerStatus{Server: server, State: model.OK, UpdatedAt: now, Targets: ts}
 	if len(ts) == 0 {
@@ -525,6 +572,7 @@ func Summarise(server string, ts []model.TargetStatus, now time.Time) model.Serv
 	return s
 }
 
+// ago writes the age of a time in words, for the summary line.
 func ago(t, now time.Time) string {
 	if t.IsZero() {
 		return "never"

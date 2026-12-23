@@ -1,3 +1,5 @@
+// Tests for the import checks in actions.go.
+
 package main
 
 import (
@@ -10,6 +12,7 @@ import (
 func TestImportCannotRedirectCredential(t *testing.T) {
 	bmc := config.Target{ID: "b", Type: "redfish", URL: "https://192.0.2.5", Credential: "bmc"}
 	cur := &config.Config{Targets: []config.Target{bmc}}
+	// "bmc" is stored and in use; "unused" is stored but no target uses it
 	stored := func(n string) bool { return n == "bmc" || n == "unused" }
 	try := func(m func(*config.Target)) error {
 		t := bmc
@@ -22,6 +25,7 @@ func TestImportCannotRedirectCredential(t *testing.T) {
 	if err := try(func(t *config.Target) { t.Credential, t.URL = "new", "https://192.0.2.8" }); err != nil {
 		t.Fatal("target with a login not saved here refused:", err)
 	}
+	// each case changes one thing that would send the saved login somewhere else
 	for what, m := range map[string]func(*config.Target){
 		"other host":       func(t *config.Target) { t.URL = "https://192.0.2.66" },
 		"plain http":       func(t *config.Target) { t.URL = "http://192.0.2.5" },

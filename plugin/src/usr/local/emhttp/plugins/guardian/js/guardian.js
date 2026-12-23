@@ -3,19 +3,25 @@
  * Every reading says which server collected it and how old it is; a reading we cannot refresh is never shown as current. */
 (function () {
   'use strict';
+
+  /* ---------- Fixed names and order ---------- */
   var API = '/plugins/guardian/include/api.php';
   var STATE_LABEL = { ok: 'Healthy', warning: 'Warning', critical: 'Critical', stale: 'Not current', unreachable: 'Unreachable', unknown: 'Not read yet' };
   var KIND_TITLE = { system: 'System', psu: 'Power supplies', power: 'Power', fan: 'Fans', temp: 'Temperatures', memory: 'Memory', cpu: 'Processors',
     storage: 'Storage controllers', disk: 'Disks and drive bays', pool: 'ZFS pools', voltage: 'Voltages', current: 'Current', sensor: 'Other sensors' };
   var KIND_ORDER = ['system', 'psu', 'power', 'fan', 'temp', 'memory', 'cpu', 'storage', 'disk', 'pool', 'voltage', 'current', 'sensor'];
+  // how bad a state is, for "worst state wins"; same order as rank in internal/model/model.go
   var RANK = { ok: 0, unknown: 1, warning: 2, stale: 3, unreachable: 4, critical: 5 };
 
+  /* ---------- Text helpers ---------- */
+  // Blocks script injection: a BMC, a peer or an event log can hold any text, and pages are built as HTML strings. (untested)
   function esc(s) {
     return String(s == null ? '' : s).replace(/[&<>"']/g, function (c) {
       return { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c];
     });
   }
   function badge(state, label) { return '<span class="ug-badge ug-' + esc(state) + '">' + esc(label || STATE_LABEL[state] || state) + '</span>'; }
+  // the daemon sends Go's zero time (year 0001) for "never happened"
   function never(iso) { return !iso || String(iso).indexOf('0001-') === 0; }
   function agoS(s) {
     if (s == null || s < 0) return 'never';
@@ -38,6 +44,8 @@
     if (it.crit_low != null) p.push('crit ≤ ' + it.crit_low);
     return esc(p.join(', '));
   }
+  /* ---------- Talking to the daemon (include/api.php) ---------- */
+  // get: read one named resource. Rejects with the daemon's own error text.
   function get(p, q) {
     return fetch(API + '?p=' + encodeURIComponent(p) + (q || ''), { credentials: 'same-origin', cache: 'no-store' }).then(function (r) {
       return r.json().then(function (j) { if (!r.ok) throw new Error(j.error || ('HTTP ' + r.status)); return j; });
@@ -48,6 +56,7 @@
     var t = typeof csrf_token !== 'undefined' ? csrf_token : '';
     f.set('csrf_token', t); f.set('ug_token', t);
   }
+  // post: one Settings action with a JSON body; rejects like get
   function post(action, body) {
     var f = new URLSearchParams();
     setToken(f); // Unraid's page-global token
@@ -57,6 +66,8 @@
       return r.json().then(function (j) { if (!r.ok) throw new Error(j.error || ('HTTP ' + r.status)); return j; });
     });
   }
+  /* ---------- Parts shared by several pages ---------- */
+  // fail: replaces the page when loading it failed (daemon down, or an answer this script could not draw)
   function fail(el, err) {
     el.innerHTML = '<div class="ug-note ug-note-bad"><strong>Guardian is not answering on this server.</strong> ' + esc(err.message) +
       '<br>Check <code>/etc/rc.d/rc.guardian status</code> and <code>/var/log/guardian.log</code>.</div>';
@@ -67,6 +78,7 @@
       esc(new Date(v.generated_at).toLocaleTimeString()) + (i.ram_mode ? ' · <b>history in RAM (array not started)</b>' : '') +
       (i.restored_from ? ' · <b>settings restored from saved version ' + esc(i.restored_from) + '</b>' : '') + '</p>';
   }
+  // instanceLine: can this server reach the Guardian on that server, when was it last seen, is its clock off
   function instanceLine(inst) {
     if (!inst) return '<span class="ug-muted">no Guardian here (hardware read by others)</span>';
     if (inst.self) return '<span>this server</span>';
@@ -76,6 +88,7 @@
     if (Math.abs(inst.clock_skew_s || 0) > 60) h += ' <small class="ug-warn-t">clock differs by ' + esc(Math.round(inst.clock_skew_s)) + ' s</small>';
     return h;
   }
+  // readingLine: who collected a reading and how old it is
   function readingLine(r) {
     var age = r.age_s >= 0 ? agoS(r.age_s) : 'never read';
     return esc(r.target_id) + ' <small>(' + esc(r.kind) + ')</small> · collected by <b>' + esc(r.collector) + '</b> · ' + esc(age) +
@@ -83,6 +96,7 @@
   }
 
   /* ---------- Overview ---------- */
+  // One banner with the worst state, one card per server, and one card for the replication pair.
   function overview(el) {
     get('status').then(function (d) {
       var v = d.view, srv = v.servers || [];
@@ -92,6 +106,7 @@
       var bad = srv.filter(function (s) { return s.state !== 'ok'; }).map(function (s) { return s.server + ': ' + s.summary; });
       if (v.pair && v.pair.state !== 'ok') bad.push('Replication: ' + v.pair.summary);
       var h = '<div class="ug-banner ug-' + esc(worst) + '">' + esc(bad.length ? 'Needs attention: ' + bad.join(' · ') : 'All servers healthy' + (v.pair ? ', replication current.' : '.')) + '</div>';
+      // servers whose Guardian does not answer: their readings below are old, say so at the top
       var down = (v.instances || []).filter(function (i) { return !i.self && i.status !== 'ok'; });
       down.forEach(function (i) {
         h += '<div class="ug-note ug-note-bad"><b>Guardian on ' + esc(i.name) + ' is not reachable from ' + esc(v.this_server) + '</b> (last seen ' + esc(ago(i.last_ok)) +
@@ -123,6 +138,7 @@
       el.innerHTML = h;
     }).catch(function (e) { fail(el, e); });
   }
+  // roleOf: "primary" or "standby" when the server is part of the DR pair, else empty
   function roleOf(v, server) {
     if (!v.pair) return '';
     if (v.pair.primary === server) return 'primary';
@@ -131,9 +147,11 @@
   }
 
   /* ---------- Hardware ---------- */
+  // the chosen server tab, remembered in this browser tab only (storage can be switched off, then it is just not kept)
   var hwServer = null;
   try { hwServer = sessionStorage.getItem('ug-hw-server'); } catch (e) {}
 
+  // sparkline: the power history as a small line graph. A nearly flat line gets extra range, so noise does not look big.
   function sparkline(samples) {
     if (!samples || samples.length < 2) return '<p class="ug-muted">No power history for this server yet (it builds up over the next hours).</p>';
     var w = 600, h = 80, ys = samples.map(function (p) { return p.w; });
@@ -151,6 +169,7 @@
       ' W · ' + samples.length + ' samples · newest ' + esc(ago(samples[samples.length - 1].t)) + '</div>';
   }
 
+  // itemsTable: one row per reading, with its limits and age
   function itemsTable(items) {
     var h = '<table class="ug-table"><thead><tr><th>Name</th><th>Reading</th><th>State</th><th>Limits</th><th>Observed</th></tr></thead><tbody>';
     items.forEach(function (it) {
@@ -160,6 +179,8 @@
     return h + '</tbody></table>';
   }
 
+  // drift: firmware and BIOS values side by side, for settings that at least two servers report. Only the best reading per
+  // server counts. Differences are marked, not judged.
   function drift(servers) {
     var byName = Object.create(null), names = [];
     servers.forEach(function (s) {
@@ -187,6 +208,7 @@
     return h + '</tbody></table>';
   }
 
+  // One tab per server; per target its readings by kind, the event log, then the power graph and the drift table.
   function hardware(el) {
     get('status').then(function (d) {
       var srv = (d.view.servers || []).filter(function (s) { return (s.readings || []).length; });
@@ -197,6 +219,7 @@
         return '<button type="button" class="ug-tab' + (x.server === hwServer ? ' ug-tab-on' : '') + '" data-srv="' + esc(x.server) + '">' + esc(x.server) + ' ' + badge(x.state) + '</button>';
       }).join('') + '</div>';
       h += '<div class="ug-banner ug-' + esc(s.state) + '">' + esc(s.server + ': ' + s.summary) + '</div>';
+      // the same target can be read by several servers: the best reading is shown in full, the others get one line
       var byTarget = Object.create(null), order = [];
       (s.readings || []).forEach(function (r) { if (!byTarget[r.target_id]) { byTarget[r.target_id] = []; order.push(r.target_id); } byTarget[r.target_id].push(r); });
       order.forEach(function (id) {
@@ -208,10 +231,12 @@
           h += '<div class="ug-muted">Also read by <b>' + esc(r.collector) + '</b>: ' + badge(r.state) + ' last good ' + esc(r.age_s >= 0 ? agoS(r.age_s) : 'never') +
             (r.error ? ' · ' + esc(r.error) : '') + (r.current ? '' : ' · not current') + '</div>';
         });
+        // say why the values below may be old or incomplete
         if (t.note) h += '<div class="ug-note ug-note-bad">' + esc(t.note) + '. Values below are as of ' + esc(when(t.as_of)) + ', via ' + esc(t.collector) + '.</div>';
         if (t.error) h += '<div class="ug-note ug-note-bad">Last attempt by ' + esc(t.collector) + ' failed: ' + esc(t.error) + '</div>';
         (t.notes || []).forEach(function (n) { h += '<div class="ug-note ug-note-bad">' + esc(n) + '</div>'; });
         if (t.current && (t.state === 'stale' || t.state === 'unreachable')) h += '<div class="ug-note ug-note-bad">The readings below are the last known values, not current.</div>';
+        // readings by kind; a group with a problem starts open
         var groups = Object.create(null);
         (t.items || []).forEach(function (it) { if (it.kind !== 'firmware' && it.kind !== 'bios') (groups[it.kind] = groups[it.kind] || []).push(it); });
         KIND_ORDER.concat(Object.keys(groups).filter(function (k) { return KIND_ORDER.indexOf(k) < 0; })).forEach(function (k) {
@@ -232,6 +257,7 @@
       h += '<details class="ug-group" open><summary>Power, last 24 hours</summary><div id="ug-power">Loading…</div></details>';
       h += '<details class="ug-group"><summary>Firmware and BIOS drift</summary>' + drift(d.view.servers || []) + '</details>' + footer(d);
       el.innerHTML = h;
+      // tab clicks redraw the page with fresh data
       Array.prototype.forEach.call(el.querySelectorAll('.ug-tab'), function (b) {
         b.addEventListener('click', function () {
           hwServer = b.getAttribute('data-srv');
@@ -239,6 +265,7 @@
           hardware(el);
         });
       });
+      // the graph loads after the page; without it the page is still complete, so a failure is ignored
       get('power', '&server=' + encodeURIComponent(s.server) + '&hours=24').then(function (p) {
         var pe = document.getElementById('ug-power'); if (pe) pe.innerHTML = sparkline(p.samples);
       }).catch(function () {});
@@ -246,6 +273,7 @@
   }
 
   /* ---------- Replication (observe only) ---------- */
+  // Shows the pair as the observer sees it: members, datasets, scheduled jobs, checks, and whether standby-check agrees.
   function replication(el) {
     get('status').then(function (d) {
       var v = d.view, p = v.pair;
@@ -290,6 +318,7 @@
           (a.unmatched && a.unmatched.length ? ' · lines without an observer check: ' + esc(a.unmatched.join('; ')) : '') + '</div>';
         else h += '<p class="ug-muted">The observer is compared with standby-check during the 30 minutes after each standby-check run (the results are recorded below).</p>';
       }
+      // earlier comparisons between the observer and standby-check, recorded by the pair members
       var g = d.gate || [];
       h += '<h3 class="ug-h">Observer vs standby-check, recorded</h3>';
       if (!g.length) h += '<p class="ug-muted">No comparison recorded on this server yet (recorded by the pair members after each standby-check run).</p>';
@@ -305,6 +334,7 @@
   }
 
   /* ---------- Settings ---------- */
+  // field, check, targetRow: HTML for one text input, one checkbox and one row of the hardware table
   function field(label, name, value, help, type) {
     return '<label class="ug-field"><span>' + esc(label) + '</span><input type="' + (type || 'text') + '" name="' + esc(name) + '" value="' + esc(value == null ? '' : value) + '">' +
       (help ? '<small class="ug-muted">' + esc(help) + '</small>' : '') + '</label>';
@@ -324,8 +354,11 @@
       '<td><input name="cipher" value="' + esc(t.cipher || '') + '" size="2"></td>' +
       '<td><button type="button" class="ug-del">Remove</button></td></tr>';
   }
+  // msg: a short result line; the text is escaped here, so callers pass plain text
   function msg(el, ok, text) { el.innerHTML = '<div class="ug-note' + (ok ? '' : ' ug-note-bad') + '">' + esc(text) + '</div>'; }
 
+  // Draws the whole Settings page: form, credentials, peers, saved versions, and the other servers' settings (read-only).
+  // A pairing string that cannot be read does not stop the page; its error is shown in the Peers part.
   function settings(el) {
     Promise.all([get('config'), get('status'), get('versions'), get('pairing').catch(function (e) { return { error: e.message }; })]).then(function (r) {
       var oc = r[0], d = r[1], vers = r[2], pairing = r[3], c = oc.config, v = d.view;
@@ -334,6 +367,7 @@
         'Readings and power history are disposable telemetry (not backed up); settings are versioned on the flash drive and included in your flash backups.</div>';
       if (oc.restored_from) h += '<div class="ug-note ug-note-bad">config.json was not valid at start; running on saved version ' + esc(oc.restored_from) + '. Saving below writes a valid config.json again.</div>';
 
+      // --- the settings form of this server
       h += '<form id="ug-cfg" class="ug-form"><h3 class="ug-h">This server: ' + esc(c.this_server) + '</h3>' +
         field('Addresses (how other servers reach this one, in order)', 'addresses', (c.addresses || []).join(', '), 'IP addresses only, comma separated. Include every address this server can have (e.g. a failover service IP and its fallback).') +
         field('Web UI address', 'web_url', c.web_url, 'Used for "Edit on this server" links on the other servers, e.g. http://192.0.2.1:8080') +
@@ -353,6 +387,7 @@
         field('Also copy each version to', 'copy_to', c.backup.copy_to, 'Optional folder under /mnt/…; off when empty.') +
         '<p><button type="submit" class="ug-primary">Save settings</button> <span id="ug-cfg-msg"></span></p></form>';
 
+      // --- credentials: only the name and whether it is set; the daemon never sends a value back
       var creds = oc.credentials || [];
       h += '<h3 class="ug-h">Credentials on this server</h3>';
       if (!creds.length) h += '<p class="ug-muted">No target here needs a credential.</p>';
@@ -365,6 +400,7 @@
         h += '</tbody></table><p class="ug-muted">Use a read-only BMC account. Values are stored on this server only.</p>';
       }
 
+      // --- peers: this server's pairing string, paired servers, and the form to pair another one
       h += '<h3 class="ug-h">Peers</h3>';
       if (pairing.error) h += '<div class="ug-note ug-note-bad">' + esc(pairing.error) + '</div>';
       else h += '<div>This server\'s pairing string (paste it on the other server):</div><textarea readonly class="ug-pair" rows="2">' + esc(pairing.pairing) + '</textarea>' +
@@ -379,6 +415,7 @@
         '<p><button type="submit">Check pairing string</button></p><div id="ug-pair-msg"></div></form>' +
         '<p class="ug-muted">Pairing works in both directions: paste each server\'s string on the other. It adds one restricted SSH key line (read-only status command, from its addresses only) and changes no other SSH access.</p>';
 
+      // --- saved versions, export and import
       h += '<h3 class="ug-h">Saved versions</h3><table class="ug-table"><thead><tr><th>Version</th><th>Saved</th><th>Reason</th><th></th></tr></thead><tbody>' +
         (vers.versions || []).map(function (x) {
           return '<tr><td><code>' + esc(x.id) + '</code></td><td>' + esc(when(x.at)) + '</td><td>' + esc(x.reason) + '</td><td><button type="button" class="ug-restore" data-id="' + esc(x.id) + '">Preview restore</button></td></tr>';
@@ -386,8 +423,11 @@
         '<p><button type="button" id="ug-export">Download settings export</button> <label class="ug-file">Import settings file <input type="file" id="ug-import" accept=".json,application/json"></label></p>' +
         '<div id="ug-vmsg"></div>';
 
+      // --- other servers, from their own reports
       h += '<h3 class="ug-h">Other servers (read-only)</h3>';
       (v.servers || []).filter(function (s) { return s.config && !(s.instance && s.instance.self); }).forEach(function (s) {
+        // The address comes from a peer: only http(s) becomes a link, so "javascript:" never runs. (untested here; the daemon
+        // also cleans it. Proven: internal/cluster/cluster_test.go TestReportWithBadLinkOrPatternIsCleaned)
         var pc = s.config, link = /^https?:\/\//i.test(pc.web_url || '') ? pc.web_url.replace(/\/$/, '') + '/Guardian' : '';
         h += '<details class="ug-group"><summary>' + esc(s.server) + ' ' + instanceLine(s.instance) + '</summary>' +
           (link ? '<p><a href="' + esc(link) + '" target="_blank" rel="noopener">Edit on ' + esc(s.server) + '</a></p>' : '<p class="ug-muted">Edit these settings on ' + esc(s.server) + ' itself (no web address set there).</p>') +
@@ -406,15 +446,19 @@
     }).catch(function (e) { fail(el, e); });
   }
 
+  // list: comma-separated text to an array; num: text to a number, 0 when it is not one (the daemon then uses its default
+  // or refuses the settings)
   function list(s) { return String(s || '').split(',').map(function (x) { return x.trim(); }).filter(Boolean); }
   function num(s) { var n = parseInt(s, 10); return isNaN(n) ? 0 : n; }
 
+  // wireSettings: connects the buttons and forms of the Settings page. oc is the settings answer the page was drawn from.
   function wireSettings(el, oc) {
     var form = el.querySelector('#ug-cfg');
     var tbody = el.querySelector('.ug-targets tbody');
     function bindDel() { Array.prototype.forEach.call(el.querySelectorAll('.ug-del'), function (b) { b.onclick = function () { b.closest('tr').remove(); }; }); }
     bindDel();
     el.querySelector('#ug-addt').onclick = function () { tbody.insertAdjacentHTML('beforeend', targetRow({ server: oc.config.this_server, type: 'host' })); bindDel(); };
+    // Save: start from a copy of the loaded settings, so fields this form does not show are sent back unchanged
     form.addEventListener('submit', function (ev) {
       ev.preventDefault();
       var f = form.elements, c = JSON.parse(JSON.stringify(oc.config));
@@ -425,6 +469,7 @@
       c.dr = { enabled: f.dr_enabled.checked, scripts_dir: f.dr_scripts.value.trim(), dr_dir: f.dr_dir.value.trim(), cron_file: f.dr_cron.value.trim(),
         allow_standby_containers: list(f.dr_allow.value), pair_peer: f.dr_pair.value.trim(), evidence_target: f.dr_evidence.value.trim() };
       c.backup = { keep_versions: num(f.keep.value), copy_to: f.copy_to.value.trim() };
+      // the profile, port and plain-http choice are not in the table: take them from the target with the same id
       var old = Object.create(null);
       (oc.config.targets || []).forEach(function (t) { old[t.id] = t; });
       c.targets = Array.prototype.map.call(tbody.querySelectorAll('tr'), function (tr) {
@@ -444,6 +489,7 @@
         setTimeout(function () { settings(el); }, 1200);
       }).catch(function (e) { msg(out, false, 'Not saved: ' + e.message); });
     });
+    // Credentials: sent once, then the fields are emptied
     Array.prototype.forEach.call(el.querySelectorAll('.ug-cred'), function (cf) {
       cf.addEventListener('submit', function (ev) {
         ev.preventDefault();
@@ -453,6 +499,8 @@
         }).catch(function (e) { out.textContent = 'Not saved: ' + e.message; });
       });
     });
+    // Pairing in two steps: preview shows the host key and the SSH line, then the confirmation sends that same host key
+    // back. The daemon refuses when it does not match the pairing string.
     var pf = el.querySelector('#ug-pairf'), pm = el.querySelector('#ug-pair-msg');
     pf.addEventListener('submit', function (ev) {
       ev.preventDefault();
@@ -471,6 +519,7 @@
         };
       }).catch(function (e) { msg(pm, false, e.message); });
     });
+    // Unpair: asks once more, in the same row
     Array.prototype.forEach.call(el.querySelectorAll('.ug-unpair'), function (b) {
       b.onclick = function () {
         var n = b.getAttribute('data-name');
@@ -483,6 +532,7 @@
         };
       };
     });
+    // Restore and import share one step: show the changes first, apply only after a click
     var vm = el.querySelector('#ug-vmsg');
     function previewThen(changes, label, apply) {
       vm.innerHTML = '<div class="ug-note"><b>' + esc(label) + '</b> — changes to this server\'s settings (peers and credentials are not changed):<pre class="ug-diff">' +
@@ -501,6 +551,7 @@
         }).catch(function (e) { msg(vm, false, e.message); });
       };
     });
+    // Export: the browser saves the answer as a file; it holds settings only, no credentials
     el.querySelector('#ug-export').onclick = function () {
       get('export').then(function (doc) {
         var a = document.createElement('a');
@@ -509,6 +560,7 @@
         document.body.appendChild(a); a.click(); a.remove();
       }).catch(function (e) { msg(vm, false, e.message); });
     };
+    // Import: the size limit keeps the request below the limit in api.php
     el.querySelector('#ug-import').onchange = function (ev) {
       var file = ev.target.files[0];
       if (!file) return;
@@ -527,7 +579,11 @@
   var ACTION_LABEL = { 'drill': 'Drill (failover test)', 'promote-dry-run': 'Promote dry run', 'promote': 'Promote', 'demote': 'Demote' };
   var RUN_LABEL = { running: 'Running', finished: 'Finished', failed: 'Failed', 'outcome-unknown': 'Outcome unknown' };
   var RUN_STATE = { running: 'unknown', finished: 'ok', failed: 'critical', 'outcome-unknown': 'warning' };
+  // runName: the action with its mode, as shown in the history
   function runName(r) { var q = r.start.request; return (ACTION_LABEL[q.action] || q.action) + (q.mode ? ' (' + q.mode + (q.force ? ', force' : '') + ')' : ''); }
+  // The FORCE button appears only after an emergency dry run, at most 15 minutes old, that was refused because the old
+  // primary still answers. This only hides the button; the daemon checks the same rule again.
+  // Proven for the daemon's rule, not for this button: internal/dr/gate_test.go TestForce
   function lastEmergencyDryStill(runs) {
     for (var i = 0; i < runs.length; i++) {
       var r = runs[i], q = r.start.request;
@@ -536,6 +592,7 @@
     }
     return false;
   }
+  // Draws the DR page: role, lock, the actions that fit the role, history and the schedule. Redraws every 5 s during a run.
   function dr(el) {
     if (el.querySelector('.ug-dr-confirm')) return; // never refresh away an open confirmation
     get('dr').then(function (v) {
@@ -545,6 +602,7 @@
       if (v.lock) h += '<div class="ug-note' + (v.lock.state === 'stale' ? ' ug-note-bad' : '') + '"><b>DR lock ' + (v.lock.state === 'stale' ? 'STALE' : 'held') + ':</b> ' +
         esc(v.lock.lease.holder + ' – ' + v.lock.lease.action + ' (' + v.lock.lease.id + ') since ' + when(v.lock.lease.acquired)) + '</div>';
       (v.warnings || []).forEach(function (w) { h += '<div class="ug-note ug-note-bad">' + esc(w) + '</div>'; });
+      // the action, mode and force of a button are fixed words from this file; api.php checks them again
       var btn = function (a, mode, force, label) {
         return '<button type="button" class="ug-dr-btn" data-a="' + a + '" data-m="' + (mode || '') + '" data-f="' + (force ? '1' : '') + '">' + esc(label) + '</button> ';
       };
@@ -573,12 +631,14 @@
       el.innerHTML = h;
       wireDR(el);
       wireSched(el, v);
+      // follow a running action: show its output and look again in 5 s
       var running = runs.some(function (r) { return r.state === 'running'; });
       if (running) { var open = runs.filter(function (r) { return r.state === 'running'; })[0]; showLog(el, open.start.id); setTimeout(function () { dr(el); }, 5000); }
     }).catch(function (e) { fail(el, e); });
   }
   // ---- DR schedule (M3b): who runs the DR cron jobs, last runs, switch + pause ----
   var JOB_LABEL = { frequent: 'Replication (frequent)', nightly: 'Replication (nightly)', sync: 'Config copy to the standby', check: 'Daily standby check' };
+  // schedHTML: the schedule part of the DR page. s.state says who runs the jobs: cron, guardian, missing or unknown-lines.
   function schedHTML(s, role) {
     if (!s) return '';
     var h = '<h3 class="ug-h">DR schedule</h3>';
@@ -591,6 +651,7 @@
       h += '<table class="ug-table"><thead><tr><th>Job</th><th>When (cron)</th><th>Runs</th><th>Last run</th><th>Result</th><th>Last success</th></tr></thead><tbody>' +
         s.jobs.map(function (j) {
           var l = j.last && j.last.last, res = '<span class="ug-muted">' + (s.state === 'guardian' ? 'not run yet' : 'recorded once Guardian runs it') + '</span>';
+          // exit 75 = skipped (paused, or a promote/demote was running): not a failure
           var skip = l && (l.paused || l.exit === 75);
           if (l) res = skip ? badge('warning', l.paused ? 'skipped (paused)' : esc((l.note || 'skipped').replace(/^skipped: /, 'skipped: '))) : (l.exit === 0 ? badge('ok', 'ok') : badge('critical', 'exit ' + l.exit) +
             ((l.tail || []).length || l.note ? '' : ' <small class="ug-muted">details in the script\'s own log</small>'));
@@ -608,6 +669,8 @@
     h += '</div><div id="ug-sch-panel"></div>';
     return h;
   }
+  // wireSched: each switch opens a panel that explains the change. All but Resume need the server's name typed; the
+  // daemon compares it.
   function wireSched(el, v) {
     var s = v.schedule || {};
     Array.prototype.forEach.call(el.querySelectorAll('.ug-sch-btn'), function (b) {
@@ -634,6 +697,7 @@
       };
     });
   }
+  // showLog: the output of one action, as plain text (textContent, so nothing in it can run)
   function showLog(el, id) {
     get('drlog', '&id=' + encodeURIComponent(id)).then(function (j) {
       var pre = el.querySelector('#ug-dr-out');
@@ -641,6 +705,7 @@
       pre.scrollTop = pre.scrollHeight;
     });
   }
+  // wireDR: the history links, and the action buttons. A button only asks for a preview; nothing runs yet.
   function wireDR(el) {
     Array.prototype.forEach.call(el.querySelectorAll('.ug-dr-log'), function (a) {
       a.onclick = function (e) { e.preventDefault(); showLog(el, a.getAttribute('data-id')); };
@@ -656,11 +721,15 @@
       };
     });
   }
+  // postForm: like post, for actions whose fields api.php checks one by one
   function postForm(f) {
     return fetch(API, { method: 'POST', credentials: 'same-origin', cache: 'no-store', body: f }).then(function (r) {
       return r.json().then(function (j) { if (!r.ok) throw new Error(j.error || ('HTTP ' + r.status)); return j; });
     });
   }
+  // preview: what the daemon found out and decided. Refused = only the reason. Allowed = the exact command, notes, warnings
+  // and the texts to type; Start sends them with the one-time code of this preview.
+  // Proven for the one-time code and the typed texts: internal/dr/store_test.go TestNoncesSingleUse, TestCheckTokens
   function preview(el, panel, title, p) {
     var d = p.decision, h = '<div class="ug-form ug-dr-confirm"><h3 class="ug-h">' + esc(title) + '</h3>';
     if (p.evidence) {
@@ -691,8 +760,10 @@
     };
   }
 
+  /* ---------- Start: draw the page named in data-view, then refresh it every minute ---------- */
   var views = { overview: overview, hardware: hardware, replication: replication, settings: settings, dr: dr };
   var refresh = { overview: true, hardware: true, replication: true, dr: true }; // settings never auto-refresh (it holds a form)
+  // No refresh while the browser tab is hidden or the mouse is over a table (it would move under the reader).
   function boot() {
     Array.prototype.forEach.call(document.querySelectorAll('.ug[data-view]'), function (el) {
       var name = el.getAttribute('data-view'), v = views[name];

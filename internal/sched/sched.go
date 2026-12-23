@@ -1,6 +1,9 @@
 // Package sched holds the DR schedule takeover (M3b, "Phase B"): the fixed list of scheduled DR jobs, and the
 // conversion of the existing cron file into one whose lines run the same scripts through `guardian run <job>`
 // (and back). It never executes anything; callers write files and run update_cron.
+//
+// Used by `guardian run` and the schedule switch (cmd/guardian schedrun.go, schedule.go). Untrusted input: the cron file's
+// text, because its lines run as root.
 package sched
 
 import (
@@ -8,6 +11,8 @@ import (
 	"regexp"
 	"strings"
 )
+
+// --- The fixed job list ---
 
 // Job is one scheduled DR job. Names are the only thing that travels in the cron line; script + args come from here.
 type Job struct {
@@ -34,6 +39,7 @@ func Lookup(name string) (Job, bool) {
 	return Job{}, false
 }
 
+// byScript finds the job by its script and exact arguments.
 func byScript(script, args string) (Job, bool) {
 	for _, j := range Jobs {
 		if j.Script == script && strings.Join(j.Args, " ") == args {
@@ -42,6 +48,8 @@ func byScript(script, args string) (Job, bool) {
 	}
 	return Job{}, false
 }
+
+// --- Constants shared with the cron line ---
 
 // Bin is where the plugin installs the binary; the managed line falls back to the plain script when it is missing.
 const Bin = "/usr/local/sbin/guardian"
@@ -52,6 +60,8 @@ const ExitCannotRun = 70
 
 // Marker is the first line of a managed file.
 const Marker = "# Managed by Guardian (DR schedule, Phase B)."
+
+// --- Reading cron lines ---
 
 // Line is one schedule entry.
 type Line struct {
@@ -73,6 +83,9 @@ func IsManaged(text string) bool { return strings.HasPrefix(strings.TrimLeft(tex
 // ParseOriginal reads the existing (unmanaged) cron file. Every non-comment line must be one of the known jobs run from
 // scriptsDir, optionally followed by "> /dev/null 2>&1" and "&& <after-success>"; anything else is listed in unknown
 // (the takeover is then refused). Comments are returned so Render can keep them.
+// Stops a line with another folder, script, argument or extra command from being taken over as a DR job.
+// Proven: sched_test.go TestParseOriginalRefusesUnknown. The after-success command is kept word for word and not
+// judged: it already ran as root before.
 func ParseOriginal(text, scriptsDir string) (lines []Line, comments []string, unknown []string) {
 	dir := strings.TrimRight(scriptsDir, "/")
 	re := regexp.MustCompile(`^` + specRe + regexp.QuoteMeta(dir) + `/([a-z-]+\.sh)((?:\s+[a-z]+)?)(?:\s*>\s*/dev/null\s+2>&1)?` + afterRe + `$`)
@@ -91,6 +104,7 @@ func ParseOriginal(text, scriptsDir string) (lines []Line, comments []string, un
 			unknown = append(unknown, l)
 			continue
 		}
+		// the same job twice would run it twice; "%" ends a command in cron, so it would not survive the rewrite
 		j, ok := byScript(m[2], strings.TrimSpace(m[3]))
 		if !ok || seen[j.Name] || strings.Contains(m[4], "%") {
 			unknown = append(unknown, l)
@@ -102,6 +116,9 @@ func ParseOriginal(text, scriptsDir string) (lines []Line, comments []string, un
 	return lines, comments, unknown
 }
 
+// --- Writing the managed file ---
+
+// plain is the command as the original file had it.
 func plain(j Job, dir string) string {
 	return strings.TrimSpace(strings.TrimRight(dir, "/") + "/" + j.Script + " " + strings.Join(j.Args, " "))
 }
@@ -109,6 +126,7 @@ func plain(j Job, dir string) string {
 // Render writes the managed file: the same schedule, each line through `guardian run`, falling back to the plain
 // script when the binary is missing (so DR keeps running if the plugin is gone). The after-success command runs only
 // when the job succeeded, exactly as before.
+// Reading it back gives the same schedule. Proven: sched_test.go TestRenderRoundTrip.
 func Render(lines []Line, comments []string, scriptsDir string) string {
 	var b strings.Builder
 	b.WriteString(Marker + "\n")
@@ -130,7 +148,11 @@ func Render(lines []Line, comments []string, scriptsDir string) string {
 	return b.String()
 }
 
+// --- Reading the managed file back ---
+
 // ParseManagedLine returns the job and its after-success command of one managed line.
+// A job name that is not on the list is refused. Proven: sched_test.go TestParseManagedLineRejectsUnknownJob. The plain
+// script inside the line is not compared with the job.
 func ParseManagedLine(l string) (spec, job, after string, ok bool) {
 	m := managedRe.FindStringSubmatch(strings.TrimSpace(l))
 	if m == nil {

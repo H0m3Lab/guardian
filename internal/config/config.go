@@ -1,3 +1,7 @@
+// config.go: the settings file: its layout, defaults and validation; and the credential files.
+// Used by all of cmd/guardian, the poller and the cluster package. Reads config.json and <name>.cred in the plugin
+// folder on the flash; writes credentials there. Untrusted: settings from the page, an import or an older file.
+
 // Package config loads Guardian's settings (non-secret, JSON on flash) and credential files.
 // Credentials are read on demand, held only in memory, and never written back, logged, synced or returned.
 //
@@ -20,6 +24,8 @@ import (
 	"time"
 )
 
+// --- Defaults ---
+
 const (
 	DefaultDir      = "/boot/config/plugins/guardian"
 	DefaultDRDir    = "/boot/config/guardian" // role, peer, dr.conf, boot-guard.sh of the DR scripts
@@ -31,6 +37,8 @@ const (
 	defaultStaleFac = 3
 	defaultKeep     = 20
 )
+
+// --- Layout of the settings file ---
 
 // Target is one thing this instance polls: a BMC/iDRAC (redfish, ipmi-lan), this host's BMC in-band (ipmi-local),
 // or this host's own disks/pools (host). Server names the machine whose hardware it describes.
@@ -55,17 +63,20 @@ type Peer struct {
 	Addresses []string `json:"addresses"`
 }
 
+// Intervals are the seconds between two reads of the same kind.
 type Intervals struct {
 	SensorsSec   int `json:"sensors_s"`
 	EventsSec    int `json:"events_s"`
 	InventorySec int `json:"inventory_s"`
 }
 
+// Stackbrief is the optional status file for another tool. Off by default.
 type Stackbrief struct {
 	Enabled bool   `json:"enabled"`
 	Path    string `json:"path,omitempty"` // file Guardian writes the status summary to
 }
 
+// Backup says how many settings versions are kept, and where an extra copy goes.
 type Backup struct {
 	KeepVersions int    `json:"keep_versions"`     // config versions kept on flash
 	CopyTo       string `json:"copy_to,omitempty"` // optional extra folder for each saved version
@@ -86,6 +97,7 @@ type DR struct {
 	AllowStandbyContainers []string `json:"allow_standby_containers,omitempty"`
 }
 
+// Config is one server's whole settings file.
 type Config struct {
 	Schema      int        `json:"schema"`
 	ThisServer  string     `json:"this_server"`
@@ -101,12 +113,17 @@ type Config struct {
 	DR          DR         `json:"dr"`
 }
 
+// --- Allowed names and patterns ---
+
+// ValidID is also the rule for names that come from peers and requests.
 var (
 	idRe    = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$`)
 	hostRe  = regexp.MustCompile(`^[A-Za-z0-9]([A-Za-z0-9.-]{0,251}[A-Za-z0-9])?$`)
 	globRe  = regexp.MustCompile(`^[A-Za-z0-9._*-]{1,64}$`)
 	ValidID = idRe.MatchString
 )
+
+// --- Loading ---
 
 // Load reads and validates the config file (schema 1 files are converted in memory).
 func Load(path string) (*Config, error) {
@@ -122,6 +139,8 @@ func Load(path string) (*Config, error) {
 }
 
 // Parse decodes, converts, defaults and validates one config document.
+// Unknown fields are refused, so a typing mistake is not silently ignored. Proven: config_test.go
+// TestValidateRejectsBadConfig.
 func Parse(b []byte) (*Config, error) {
 	var probe struct {
 		Schema int `json:"schema"`
@@ -172,6 +191,8 @@ type v1Config struct {
 	Stackbrief  Stackbrief `json:"stackbrief"`
 }
 
+// parseV1 keeps only the targets this server polled, as its own section. Proven: config_test.go
+// TestV1ConfigConvertsToThisServersSection.
 func parseV1(b []byte) (*Config, error) {
 	var v v1Config
 	dec := json.NewDecoder(bytes.NewReader(b))
@@ -201,11 +222,14 @@ func parseV1(b []byte) (*Config, error) {
 	return c, nil
 }
 
+// hostname is this machine's name in lower case.
 func hostname() string {
 	h, _ := os.Hostname()
 	return strings.ToLower(h)
 }
 
+// applyDefaults fills in what is missing. Optional features stay off. Proven: config_test.go
+// TestDefaultsStackbriefOff.
 func (c *Config) applyDefaults() {
 	if c.Schema == 0 {
 		c.Schema = CurrentSchema
@@ -253,7 +277,11 @@ func (c *Config) applyDefaults() {
 	}
 }
 
+// --- Validation ---
+
 // Validate rejects anything malformed; callers never act on an invalid config.
+// Values end up in cron lines, shell scripts, root's authorized_keys and links on the page, so odd characters stop
+// here. Proven: config_test.go TestValidateRejectsBadConfig, TestValidateRejectsUnsafeValues.
 func (c *Config) Validate() error {
 	if c.Schema != CurrentSchema {
 		return fmt.Errorf("unsupported config schema %d", c.Schema)
@@ -359,6 +387,9 @@ func ValidGlob(g string) bool { return globRe.MatchString(g) }
 // cronFileRe: the only place a DR schedule file may live (Unraid's update_cron reads these).
 var cronFileRe = regexp.MustCompile(`^/boot/config/plugins/[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+\.cron$`)
 
+// validate checks one target. Stops a login from travelling in clear text or being sent to a malformed address.
+// Proven: config_test.go TestValidateRejectsBadConfig (http without the opt-in), TestValidateRejectsUnsafeValues
+// (login in the URL, weak cipher).
 func (t Target) validate() error {
 	if !idRe.MatchString(t.ID) {
 		return fmt.Errorf("target id %q is not valid", t.ID)
@@ -405,6 +436,7 @@ func (t Target) validate() error {
 	return nil
 }
 
+// validAddresses: at most 8, IP addresses only. Proven (not an IP): config_test.go TestValidateRejectsBadConfig.
 func validAddresses(as []string) error {
 	if len(as) > 8 {
 		return errors.New("at most 8 addresses")
@@ -419,6 +451,7 @@ func validAddresses(as []string) error {
 
 // ValidOutputPath allows files/folders Guardian writes outside its own dir only under the array/pools, never on
 // the flash (wear, and the boot device) and never through "..". Symlinks are refused when the file is written.
+// Proven: config_test.go TestValidateRejectsBadConfig.
 func ValidOutputPath(p string, dir bool) error {
 	if !filepath.IsAbs(p) || filepath.Clean(p) != p {
 		return errors.New("must be an absolute path without .. or trailing /")
@@ -432,6 +465,9 @@ func ValidOutputPath(p string, dir bool) error {
 	return nil
 }
 
+// --- Reading settings ---
+
+// Interval is the time between two reads of kind; an unknown kind gets the sensor interval.
 func (c *Config) Interval(kind string) time.Duration {
 	switch kind {
 	case "events":
@@ -447,6 +483,7 @@ func (c *Config) StaleLimit() time.Duration {
 	return time.Duration(c.StaleFactor) * c.Interval("sensors")
 }
 
+// Peer returns the paired server with this name.
 func (c *Config) Peer(name string) (Peer, bool) {
 	for _, p := range c.Peers {
 		if p.Name == name {
@@ -465,7 +502,10 @@ func (c *Config) Marshal() ([]byte, error) {
 	return append(b, '\n'), nil
 }
 
+// --- Credentials: read when needed, never shown ---
+
 // Credential is a user/password pair. Its String/GoString never reveal the password.
+// Proven: config_test.go TestCredentialNeverPrinted.
 type Credential struct {
 	User     string
 	password string
@@ -479,6 +519,8 @@ func (c Credential) MarshalJSON() ([]byte, error) {
 }
 
 // LoadCredential reads <dir>/<name>.cred (key=value lines: user, password; host is ignored).
+// The name cannot lead outside dir. Proven: config_test.go TestCredentialNameValidated.
+// Spaces at the end of a line are cut off, also those of a password.
 func LoadCredential(dir, name string) (Credential, error) {
 	if !idRe.MatchString(name) {
 		return Credential{}, errors.New("invalid credential name")
@@ -521,6 +563,8 @@ func CredentialInfo(dir, name string) (set bool, updated time.Time) {
 }
 
 // WriteCredential stores a credential (write-only from the UI). Values may not contain line breaks.
+// A line break could add a second key to the file. Proven: config_test.go
+// TestWriteCredentialRoundTripAndRejectsLineBreaks, TestCredentialNameValidated.
 func WriteCredential(dir, name, user, password string) error {
 	if !idRe.MatchString(name) {
 		return errors.New("invalid credential name")
@@ -536,6 +580,7 @@ func WriteCredential(dir, name, user, password string) error {
 }
 
 // NormalizeFingerprint turns "AB:CD:..." or "abcd..." into lowercase hex without separators.
+// Anything else gives "".
 func NormalizeFingerprint(s string) string {
 	s = strings.ToLower(strings.NewReplacer(":", "", " ", "", "-", "").Replace(s))
 	for _, r := range s {

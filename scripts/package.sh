@@ -7,14 +7,19 @@
 #            (no update checks against GitHub). Default: the public manifest that downloads from GitHub releases.
 set -euo pipefail
 V=${1:?usage: scripts/package.sh <version> "<change note>" [--local]}; NOTE=${2:-"build $V"}; MODE=${3:-public}
+# the version goes into file names, both go into the manifest (XML) and shell code: allow only harmless characters
 [[ $V =~ ^[0-9]+\.[0-9]+\.[0-9]+(-[a-z0-9]+)?$ ]] || { echo "version must be X.Y.Z or X.Y.Z-tag"; exit 1; }
 [[ $NOTE =~ ^[A-Za-z0-9\ .,:()_-]+$ ]] || { echo "change note: letters, digits, space and .,:()_- only"; exit 1; }
 case $MODE in public|--local) ;; *) echo "third argument: --local or nothing"; exit 1;; esac
 cd "$(dirname "$0")/.."
+# pinned by digest: the same source always builds with the same compiler
 GO_IMAGE=golang:1.27-bookworm@sha256:d545147393d9f53226bb60624f0f53a6173493c9d3eb456ec800e15b9152036e
 REPO=https://github.com/H0m3Lab/guardian
 OUT=dist/$V; rm -rf "$OUT"; mkdir -p "$OUT"
 
+# In the container: build the static binary, lay out the package tree, set fixed modes, pack it (owner root, fixed order
+# and times, so the same input and the same xz give the same archive), then fill the manifest template with version and checksums.
+# HOST_UID/HOST_GID hand the result back to the user who ran this.
 docker run --rm -v "$PWD:/src" -w /src -e CGO_ENABLED=0 -e V="$V" -e NOTE="$NOTE" -e MODE="$MODE" -e REPO="$REPO" \
   -e HOST_UID="$(id -u)" -e HOST_GID="$(id -g)" "$GO_IMAGE" bash -ec '
   command -v xz >/dev/null || { apt-get update -qq && apt-get install -y -qq xz-utils >/dev/null; }

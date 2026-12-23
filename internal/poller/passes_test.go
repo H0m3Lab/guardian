@@ -1,3 +1,5 @@
+// Tests for the slower passes: gaps are reported, their items survive a restart, and one poll counts once.
+
 package poller
 
 import (
@@ -8,6 +10,7 @@ import (
 	"time"
 )
 
+// Covers fresh, old and never-read passes, the first minutes after a start, and which passes each target type has.
 func TestSlowPassGapsAreVisible(t *testing.T) {
 	ev, inv := 15*time.Minute, 24*time.Hour
 	fresh := passTimes{events: t0.Add(-10 * time.Minute), storage: t0.Add(-10 * time.Minute), inventory: t0.Add(-time.Hour)}
@@ -35,6 +38,7 @@ func TestSlowPassGapsAreVisible(t *testing.T) {
 	}
 }
 
+// The same poll is stored twice (early, then complete); only the first may add a power sample.
 func TestRestoreKeepsSlowPassItemsAndEarlyPublishRecordsPowerOnce(t *testing.T) {
 	cfg := &config.Config{ThisServer: "a", StaleFactor: 3, Intervals: config.Intervals{SensorsSec: 300}}
 	var samples int

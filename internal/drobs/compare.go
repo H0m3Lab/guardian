@@ -1,3 +1,8 @@
+// compare.go: turns the DR facts of both servers into the replication view: checks, dataset and job rows, one
+// verdict, and how well it agrees with the last standby-check.sh run.
+// Called by cluster.Build. Reads no files, uses no network, runs nothing. Untrusted: the other server's Facts (names
+// and texts in them are cleaned by cluster.DecodeReport before they get here).
+
 package drobs
 
 import (
@@ -9,6 +14,8 @@ import (
 	"time"
 )
 
+// --- What the view is made of ---
+
 // Member is one pair member's facts as seen from the instance that builds the view.
 type Member struct {
 	Server      string    `json:"server"`
@@ -18,7 +25,8 @@ type Member struct {
 	FetchedAt   time.Time `json:"fetched_at"`   // our clock when we received them
 }
 
-// now on the member's clock (immune to clock skew between servers)
+// clock is "now" on the member's clock, so times the member wrote down itself keep their right age when the clocks
+// differ. A received snapshot keeps the primary's creation time, so its age still shifts with the difference.
 func (m Member) clock(now time.Time) time.Time {
 	if m.GeneratedAt.IsZero() || m.FetchedAt.IsZero() {
 		return now
@@ -26,6 +34,7 @@ func (m Member) clock(now time.Time) time.Time {
 	return m.GeneratedAt.Add(now.Sub(m.FetchedAt))
 }
 
+// Check is one line of the view. Checks that standby-check.sh makes too (SC) use its wording for problems.
 type Check struct {
 	ID     string `json:"id"`
 	Name   string `json:"name"`
@@ -34,6 +43,7 @@ type Check struct {
 	SC     bool   `json:"standby_check"` // the same check exists in standby-check.sh (gate comparison)
 }
 
+// DatasetRow is one replicated dataset: the newest snapshot on each side, its age and the verdict.
 type DatasetRow struct {
 	Name          string    `json:"name"`
 	Set           string    `json:"set"`
@@ -48,6 +58,7 @@ type DatasetRow struct {
 	State         string    `json:"state"`
 }
 
+// JobRow is one line of the primary's DR schedule with its last success.
 type JobRow struct {
 	Name     string    `json:"name"`
 	Spec     string    `json:"spec"`
@@ -70,6 +81,7 @@ type Agreement struct {
 	Unmatched        []string  `json:"unmatched,omitempty"` // standby-check lines the observer has no check for
 }
 
+// PairView is the whole replication view of one pair.
 type PairView struct {
 	Primary   string       `json:"primary"`
 	Standby   string       `json:"standby"`
@@ -86,6 +98,7 @@ type PairView struct {
 // AgreementWindow: how long after a standby-check run the observer is compared with it (M2 gate).
 const AgreementWindow = 30 * time.Minute
 
+// stateRank: "unknown" is worse than "ok", so a view with something unread is never plain ok.
 var stateRank = map[string]int{"ok": 0, "unknown": 1, "warning": 2, "critical": 3}
 
 func worst(a, b string) string {
@@ -95,7 +108,11 @@ func worst(a, b string) string {
 	return a
 }
 
+// --- The comparison ---
+
 // ComparePair builds the replication view. allowContainers are name globs the admin allows on the standby.
+// Limits and problem texts follow standby-check.sh: 45 minutes for frequent datasets, 26 hours for nightly ones.
+// Proven: drobs_test.go TestComparePairVerdicts.
 func ComparePair(p, s Member, allowContainers []string, now time.Time) PairView {
 	v := PairView{Primary: p.Server, Standby: s.Server, State: "ok", Members: []Member{p, s}, Checks: []Check{},
 		Datasets: []DatasetRow{}, Jobs: []JobRow{}}
@@ -103,6 +120,9 @@ func ComparePair(p, s Member, allowContainers []string, now time.Time) PairView 
 		v.Checks = append(v.Checks, Check{ID: id, Name: name, State: state, Detail: detail, SC: sc})
 	}
 	pf, sf := p.Facts, s.Facts
+	// --- Both servers: reachable, facts present, right role ---
+	// An unreachable server is critical; one without facts is unknown. Proven (standby): drobs_test.go
+	// TestComparePairVerdicts, TestAgreementOnlyRightAfterAStandbyCheckRun.
 	switch {
 	case !p.Reachable:
 		add("primary", "Primary reachable", "critical", p.Server+" is not reachable from here; its last report is shown", false)
@@ -134,7 +154,8 @@ func ComparePair(p, s Member, allowContainers []string, now time.Time) PairView 
 		add("pool", "Standby pool health", "critical", "peer pool: not mounted (array stopped?)", true)
 	}
 
-	// datasets
+	// --- Datasets: age, common snapshot and read-only on the standby ---
+	// The standby's own list is used when it has one, otherwise the primary's.
 	sClock := s.clock(now)
 	pds := map[string]Dataset{}
 	if pf != nil {
@@ -181,6 +202,9 @@ func ComparePair(p, s Member, allowContainers []string, now time.Time) PairView 
 				last := snaps[len(snaps)-1]
 				row.StandbyLatest, row.StandbyAt = last.Name, last.Creation
 				row.AgeS = int64(sClock.Sub(last.Creation).Seconds())
+				// Can the next replication continue from here? The standby's newest snapshot must be among the
+				// primary's reported snapshots (the last 12) with the same GUID; the same name alone could be another
+				// snapshot. Proven (other GUID): drobs_test.go TestComparePairVerdicts.
 				if pd, ok := pds[d.Name]; ok && p.Reachable {
 					row.GUIDMatch = "no"
 					for _, ps := range pd.Snaps {
@@ -199,12 +223,14 @@ func ComparePair(p, s Member, allowContainers []string, now time.Time) PairView 
 			} else {
 				row.AgeS = -1
 			}
+			// No snapshot (age below 0) is stale, never fresh. Proven: drobs_test.go TestComparePairVerdicts.
 			lim := time.Duration(row.LimitS) * time.Second
 			if row.AgeS >= 0 && time.Duration(row.AgeS)*time.Second <= lim {
 				row.State = "ok"
 				add("fresh:"+d.Name, "Replicated "+d.Name, "ok", fmt.Sprintf("%s on peer is %d min old", d.Name, row.AgeS/60), true)
 			} else {
 				row.State = "critical"
+				// 277777 h and "none" are what standby-check.sh prints when there is no snapshot.
 				h := row.AgeS / 3600
 				name := row.StandbyLatest
 				if row.AgeS < 0 {
@@ -212,6 +238,8 @@ func ComparePair(p, s Member, allowContainers []string, now time.Time) PairView 
 				}
 				add("fresh:"+d.Name, "Replicated "+d.Name, "critical", fmt.Sprintf("%s on peer is stale (%d h, %s)", d.Name, h, name), true)
 			}
+			// A standby that can be written to may drift from the primary. Proven: drobs_test.go
+			// TestComparePairVerdicts.
 			if ro != "on" {
 				row.State = "critical"
 				add("ro:"+d.Name, "Read-only "+d.Name, "critical", fmt.Sprintf("%s on peer is not read-only (%s)", d.Name, ro), true)
@@ -223,6 +251,7 @@ func ComparePair(p, s Member, allowContainers []string, now time.Time) PairView 
 		v.Datasets = append(v.Datasets, row)
 	}
 
+	// --- Standby pool: half-finished receive, health ---
 	if sf != nil && s.Reachable && sf.PoolMounted {
 		if len(sf.ResumeTokens) == 0 {
 			add("resume", "No partial receive", "ok", "no partial receive on the standby", true)
@@ -235,6 +264,8 @@ func ComparePair(p, s Member, allowContainers []string, now time.Time) PairView 
 			add("pool", "Standby pool health", "critical", "peer pool: "+sf.PoolHealth+" "+sf.PoolCapacity, true)
 		}
 	}
+	// --- Same setup: could the standby really take over? ---
+	// eq: equal and not empty is ok, so two values that could not be read are a warning, not "the same" (untested).
 	if pf != nil && sf != nil && s.Reachable {
 		eq := func(id, name string, a, b string, ok, bad string) {
 			if a == b && a != "" {
@@ -257,6 +288,8 @@ func ComparePair(p, s Member, allowContainers []string, now time.Time) PairView 
 		} else {
 			add("port", "Standby GUI port", "warning", "peer GUI is on port 80", true)
 		}
+		// The standby must not run the real apps: they start only through promote.sh. Docker may run there for the
+		// containers the admin allows. Proven: drobs_test.go TestComparePairVerdicts.
 		switch {
 		case sf.DockerEnabled == "no" && sf.VMService == "disable":
 			add("services", "Standby services off", "ok", "peer Docker/VMs off", true)
@@ -304,6 +337,8 @@ func ComparePair(p, s Member, allowContainers []string, now time.Time) PairView 
 		if pf.CronMD5 != "" && sf.CronMD5 != "" && pf.CronMD5 != sf.CronMD5 {
 			add("cronsame", "Same DR schedule", "warning", "the DR schedule file differs between the pair members", false)
 		}
+		// Replication and promote log in with these keys. This compares fingerprints only; it does not try a login.
+		// Proven (key no longer accepted): drobs_test.go TestComparePairVerdicts.
 		trust := func(from, to *Facts, a, b string) {
 			if from.StandbyKey == "" {
 				add("trust:"+a, "DR SSH trust "+a+" → "+b, "unknown", a+": DR key not found", false)
@@ -316,6 +351,7 @@ func ComparePair(p, s Member, allowContainers []string, now time.Time) PairView 
 		trust(pf, sf, p.Server, s.Server)
 		trust(sf, pf, s.Server, p.Server)
 	}
+	// --- Primary: config export, failing replication, overdue jobs. Proven: drobs_test.go TestComparePairVerdicts ---
 	if pf != nil && p.Reachable && pf.PoolMounted {
 		pClock := p.clock(now)
 		if !pf.SyncOK.IsZero() && pClock.Sub(pf.SyncOK) <= 2*time.Hour {
@@ -354,6 +390,7 @@ func ComparePair(p, s Member, allowContainers []string, now time.Time) PairView 
 			}
 		}
 	}
+	// --- Verdict: the worst state wins, the first problem is the summary ---
 	var bad []string
 	for _, c := range v.Checks {
 		v.State = worst(v.State, c.State)
@@ -385,6 +422,8 @@ func ComparePair(p, s Member, allowContainers []string, now time.Time) PairView 
 	return v
 }
 
+// jobs makes one row per line of the primary's DR schedule. A job is overdue when its last success is older than its
+// limit, or when there is none.
 func jobs(pf, sf *Facts, now time.Time) []JobRow {
 	var out []JobRow
 	sameSchedule := "unknown"
@@ -394,6 +433,7 @@ func jobs(pf, sf *Facts, now time.Time) []JobRow {
 			sameSchedule = "same"
 		}
 	}
+	// A dataset without a state file is left out here; its own age check above still finds it.
 	latest := func(set string) time.Time {
 		var t time.Time
 		for _, d := range pf.Datasets {
@@ -442,7 +482,11 @@ func jobs(pf, sf *Facts, now time.Time) []JobRow {
 	return out
 }
 
-// standby-check.sh problem lines → observer check ids
+// --- Agreement with standby-check.sh ---
+
+// scPatterns: standby-check.sh problem lines → observer check ids. They match the script's exact wording, so a
+// message changed there has to change here. Proven (every problem line has a check): drobs_test.go
+// TestEveryStandbyCheckProblemHasACheck.
 var scPatterns = []struct {
 	re *regexp.Regexp
 	id string // $1 is appended when present
@@ -479,6 +523,8 @@ func ProblemID(line string) string {
 	return ""
 }
 
+// agreement compares the problems of the last standby-check run with the observer's own, for the checks both make.
+// nil when that run has no closing line in the log. Proven: drobs_test.go TestAgreementWithStandbyCheck.
 func agreement(v PairView) *Agreement {
 	if v.LastCheck == nil || !v.LastCheck.Complete {
 		return nil
@@ -512,6 +558,9 @@ func agreement(v PairView) *Agreement {
 	return a
 }
 
+// --- Small helpers ---
+
+// globAny reports whether name matches one of the patterns (a broken pattern matches nothing).
 func globAny(globs []string, name string) bool {
 	for _, g := range globs {
 		if ok, _ := path.Match(g, name); ok {
@@ -530,6 +579,7 @@ func containsStr(xs []string, x string) bool {
 	return false
 }
 
+// listDiff shows what is only in a ("<") and only in b (">"), like diff does.
 func listDiff(a, b []string) string {
 	var out []string
 	for _, x := range a {
@@ -557,6 +607,7 @@ func mapEq(a, b map[string]string) bool {
 	return true
 }
 
+// mapDiff names the scripts that differ. When none do, it is the library's own hash that differs.
 func mapDiff(a, b map[string]string) string {
 	var out []string
 	for k, v := range a {

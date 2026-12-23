@@ -1,3 +1,4 @@
 #!/bin/bash
 # Pool is mounted: restart so history moves from RAM to the configured data dir.
+# Unraid runs this file by its name (event "disks_mounted"). In the background, so the array start does not wait.
 /etc/rc.d/rc.guardian restart >/dev/null 2>&1 &

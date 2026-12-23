@@ -1,3 +1,7 @@
+// redact_test.go: tests that secrets are hidden from DR output, that ordinary text stays readable, and the size
+// limit.
+// All secrets here are made up.
+
 package dr
 
 import (
@@ -7,8 +11,10 @@ import (
 	"testing"
 )
 
+// canary is the fake secret that must never come out.
 const canary = "Canary-S3cret-9f2b"
 
+// Known values and secret-looking shapes are both hidden.
 func TestRedactorHidesCredentialShapes(t *testing.T) {
 	r := NewRedactor([]string{canary})
 	cases := []string{
@@ -36,6 +42,7 @@ func TestRedactorHidesCredentialShapes(t *testing.T) {
 	}
 }
 
+// Ordinary lines stay as they are, and a known value under 6 characters is not used.
 func TestRedactorKeepsOrdinaryText(t *testing.T) {
 	r := NewRedactor([]string{"ab"}) // too short to be used as a known value
 	for _, c := range []string{
@@ -65,6 +72,7 @@ func TestRedactorPEM(t *testing.T) {
 	}
 }
 
+// Only values of secret-looking keys are read from the .env files.
 func TestEnvSecrets(t *testing.T) {
 	d := t.TempDir()
 	os.MkdirAll(filepath.Join(d, "app1"), 0o700)
@@ -75,6 +83,7 @@ func TestEnvSecrets(t *testing.T) {
 	}
 }
 
+// A long output keeps its first and last lines and says that some are missing.
 func TestCapped(t *testing.T) {
 	c := Capped{Head: 20, Tail: 20}
 	for i := 0; i < 100; i++ {
@@ -86,6 +95,7 @@ func TestCapped(t *testing.T) {
 	}
 }
 
+// JSON fields and push URLs with a token in the path.
 func TestRedactorJSONAndPush(t *testing.T) {
 	r := NewRedactor(nil)
 	for in, bad := range map[string]string{

@@ -1,3 +1,7 @@
+// config_test.go: tests settings (validation, defaults, older formats), credentials, saved versions and safe file
+// writing.
+// Works in temp folders. TestWriteStaysInsideShare also needs to write under /mnt and is skipped when it cannot.
+
 package config
 
 import (
@@ -11,7 +15,10 @@ import (
 	"time"
 )
 
+// canary is the fake password that must never be printed.
 const canary = "CANARY-9f3b1c-not-a-real-secret"
+
+// --- Credentials ---
 
 func TestCredentialNeverPrinted(t *testing.T) {
 	dir := t.TempDir()
@@ -61,6 +68,9 @@ func TestWriteCredentialRoundTripAndRejectsLineBreaks(t *testing.T) {
 	}
 }
 
+// --- Settings: what is refused, older formats, defaults ---
+
+// Each line has one mistake.
 func TestValidateRejectsBadConfig(t *testing.T) {
 	bad := []string{
 		`{"schema":2,"this_server":"a","targets":[{"id":"t","type":"ssh"}]}`,
@@ -91,6 +101,7 @@ func TestValidateRejectsBadConfig(t *testing.T) {
 	}
 }
 
+// An old shared file becomes this server's own section: only what it polled itself.
 func TestV1ConfigConvertsToThisServersSection(t *testing.T) {
 	v1 := `{"schema":1,"this_server":"b","data_dir":"/mnt/p/ug","servers":[
 	 {"name":"a","address":"192.0.2.1","targets":[{"id":"a-bmc","type":"redfish","url":"https://192.0.2.11","credential":"a-bmc","polled_by":["b"]},{"id":"a-host","type":"host","polled_by":["a"]}]},
@@ -130,6 +141,9 @@ func TestExampleConfigIsValid(t *testing.T) {
 	}
 }
 
+// --- Versions and saving ---
+
+// Only changes are saved, only the newest are kept, and a broken config.json falls back to the newest version.
 func TestVersionsKeepNOnlyOnChangeAndFallback(t *testing.T) {
 	dir := t.TempDir()
 	v := Versions{Dir: filepath.Join(dir, "versions")}
@@ -168,6 +182,7 @@ func TestVersionsKeepNOnlyOnChangeAndFallback(t *testing.T) {
 	}
 }
 
+// Refused settings leave both config.json and the versions as they were.
 func TestWriteConfigVersionsFirstAndRefusesInvalid(t *testing.T) {
 	dir := t.TempDir()
 	v := Versions{Dir: filepath.Join(dir, "versions")}
@@ -189,6 +204,7 @@ func TestWriteConfigVersionsFirstAndRefusesInvalid(t *testing.T) {
 	}
 }
 
+// A link in the path, or as the file itself, is refused.
 func TestOutputPathsRefuseSymlinks(t *testing.T) {
 	dir := t.TempDir()
 	os.Symlink("/etc", filepath.Join(dir, "link"))
@@ -213,6 +229,8 @@ func TestFailedConfigWriteIsAnErrorNotACopyWarning(t *testing.T) {
 	}
 }
 
+// --- DR settings and links ---
+
 func TestDRPairPeerAccepted(t *testing.T) {
 	ok := `{"schema":2,"this_server":"a","peers":[{"name":"b","addresses":["192.0.2.2"]}],"targets":[{"id":"b-bmc","server":"b","type":"ipmi-lan","host":"192.0.2.9","credential":"b-bmc"}],"dr":{"pair_peer":"b","evidence_target":"b-bmc"}}`
 	if _, err := Parse([]byte(ok)); err != nil {
@@ -220,6 +238,7 @@ func TestDRPairPeerAccepted(t *testing.T) {
 	}
 }
 
+// The older key homelab_dir still works; dr_dir wins when both are there.
 func TestDRDirReadsOlderKey(t *testing.T) {
 	c, err := Parse([]byte(`{"schema":2,"this_server":"a","data_dir":"/mnt/tank/g","targets":[],"dr":{"enabled":false,"homelab_dir":"/boot/config/old"}}`))
 	if err != nil {
@@ -247,6 +266,7 @@ func TestValidWebURL(t *testing.T) {
 	}
 }
 
+// Shell characters, a script link, a login in a URL and a weak cipher are refused.
 func TestValidateRejectsUnsafeValues(t *testing.T) {
 	for i, b := range []string{
 		`{"schema":2,"this_server":"a","dr":{"scripts_dir":"/mnt/p/x; id"}}`,
@@ -261,6 +281,8 @@ func TestValidateRejectsUnsafeValues(t *testing.T) {
 		}
 	}
 }
+
+// --- Writing inside a share, first start ---
 
 // A folder that is swapped for a link after the NoSymlinks check must still not lead the write or delete outside.
 func TestWriteStaysInsideShare(t *testing.T) {
@@ -289,6 +311,7 @@ func TestWriteStaysInsideShare(t *testing.T) {
 	}
 }
 
+// A fresh install gets starting settings; a damaged file or saved versions are never replaced.
 func TestFirstRun(t *testing.T) {
 	d := t.TempDir()
 	p := filepath.Join(d, "guardian", "config.json")

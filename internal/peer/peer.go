@@ -1,6 +1,11 @@
+// peer.go: the peer key, pairing strings, pinned host keys, the ssh client and the parser for requests from peers.
+// Used by cmd/guardian: the daemon (reports), DR actions (facts, lock), the settings page (pairing) and peer-api.
+// Reads and writes the peer folder on the flash; runs ssh and ssh-keygen. Untrusted: a pasted pairing string, a
+// peer's reply, and the request text ssh passes to peer-api.
+
 // Package peer is the link between Guardian instances: SSH with a dedicated key per instance, a forced command
 // (`guardian peer-api <caller>`) and a pinned host key per peer. No new port, no new auth system.
-// In M2 the only verb is `v1 status` (read-only): every instance reads every paired peer's own report.
+// The requests a peer may send are listed at ParseCommand: read-only reports, and the DR lock.
 package peer
 
 import (
@@ -20,6 +25,9 @@ import (
 	"time"
 )
 
+// --- Names, limits and files ---
+
+// PairPrefix starts every pairing string; MaxReport is the most bytes read from a peer's reply.
 const (
 	PairPrefix  = "ugpair1"
 	ManagedMark = "guardian-peer:"
@@ -37,6 +45,8 @@ type Paths struct {
 	AuthorizedKeys []string
 }
 
+// DefaultPaths are the real files on Unraid. authorized_keys exists twice: on the flash (kept across a reboot) and
+// live.
 func DefaultPaths(pluginDir string) Paths {
 	return Paths{
 		Dir:            filepath.Join(pluginDir, "peer"),
@@ -47,6 +57,8 @@ func DefaultPaths(pluginDir string) Paths {
 
 func (p Paths) Key() string        { return filepath.Join(p.Dir, "id_ed25519") }
 func (p Paths) KnownHosts() string { return filepath.Join(p.Dir, "known_hosts") }
+
+// --- This server's own peer key ---
 
 // EnsureKey creates this instance's peer key once (ssh-keygen, no passphrase; flash, root only).
 func EnsureKey(p Paths, name string) error {
@@ -63,6 +75,8 @@ func EnsureKey(p Paths, name string) error {
 	return nil
 }
 
+// --- Pairing strings ---
+
 // Pairing is what one instance hands to another: who it is, where it is, its peer key and its host key.
 type Pairing struct {
 	Name      string   `json:"name"`
@@ -73,6 +87,7 @@ type Pairing struct {
 	HostKeyFP string   `json:"host_key_fingerprint"`
 }
 
+// String is the text the admin pastes on the other server. It holds public keys only.
 func (pr Pairing) String() string {
 	return strings.Join([]string{PairPrefix, pr.Name, strings.Join(pr.Addresses, ","), pr.Key, pr.HostKey}, " ")
 }
@@ -93,6 +108,7 @@ func OwnPairing(p Paths, name string, addresses []string) (Pairing, error) {
 	return Pairing{Name: name, Addresses: addresses, Key: k, HostKey: h, KeyFP: Fingerprint(k), HostKeyFP: Fingerprint(h)}, nil
 }
 
+// pubBlob reads the key part of an ssh-ed25519 public key file; any other kind of key is an error.
 func pubBlob(path string) (string, error) {
 	b, err := os.ReadFile(path)
 	if err != nil {
@@ -106,6 +122,8 @@ func pubBlob(path string) (string, error) {
 }
 
 // ParsePairing validates a pasted pairing string strictly.
+// Its parts end up in root's authorized_keys. Stops extra ssh options, shell characters or another kind of key from
+// getting in. Proven: peer_test.go TestParsePairing, TestPairingAcceptsIPAddressesOnly.
 func ParsePairing(s string) (Pairing, error) {
 	f := strings.Fields(strings.TrimSpace(s))
 	if len(f) != 5 || f[0] != PairPrefix {
@@ -156,15 +174,19 @@ func Fingerprint(b64 string) string {
 }
 
 // AuthorizedLine is the one managed line a peer gets in root's authorized_keys.
+// The key can run peer-api only, as this one caller name, and only from the peer's addresses. Proven (the line says
+// so; sshd enforces it): peer_test.go TestAuthorizedLineRestrictsTheKey.
 func AuthorizedLine(pr Pairing) string {
 	return fmt.Sprintf(`restrict,from="%s",command="%s peer-api %s" ssh-ed25519 %s %s%s`,
 		strings.Join(pr.Addresses, ","), ForcedBin, pr.Name, pr.Key, ManagedMark, pr.Name)
 }
 
-// ---- known_hosts (Guardian's own file; HostKeyAlias ug-<name> so any of the peer's addresses verifies) ----
+// --- known_hosts (Guardian's own file; HostKeyAlias ug-<name> so any of the peer's addresses verifies) ---
 
 func alias(name string) string { return "ug-" + name }
 
+// PinHostKey stores the host key the admin confirmed, in place of an older one for the same name. Proven:
+// peer_test.go TestKnownHostsPinning.
 func PinHostKey(p Paths, pr Pairing) error {
 	lines := readLines(p.KnownHosts())
 	var out []string
@@ -183,6 +205,7 @@ func PinHostKey(p Paths, pr Pairing) error {
 	return atomicWrite(p.KnownHosts(), []byte(strings.Join(out, "\n")+"\n"), 0o600)
 }
 
+// UnpinHostKey forgets the host key of name. Proven: peer_test.go TestKnownHostsPinning.
 func UnpinHostKey(p Paths, name string) error {
 	lines := readLines(p.KnownHosts())
 	var out []string
@@ -197,6 +220,7 @@ func UnpinHostKey(p Paths, name string) error {
 	return atomicWrite(p.KnownHosts(), []byte(strings.Join(out, "\n")+"\n"), 0o600)
 }
 
+// readLines returns nil when the file cannot be read.
 func readLines(path string) []string {
 	b, err := os.ReadFile(path)
 	if err != nil {
@@ -205,7 +229,7 @@ func readLines(path string) []string {
 	return strings.Split(strings.TrimRight(string(b), "\n"), "\n")
 }
 
-// ---- client ----
+// --- Client: one request to a peer over ssh ---
 
 // ErrWrongHost means the address answered with a different host key (e.g. the service IP moved to the other server).
 var ErrWrongHost = errors.New("address answered with a different server's host key")
@@ -223,6 +247,7 @@ func Fetch(ctx context.Context, p Paths, peerName string, addrs []string, budget
 }
 
 // Call runs one peer-api request (see ParseCommand) the same way as Fetch.
+// The addresses are tried in order until one gives a good reply; all of them share the budget.
 func Call(ctx context.Context, p Paths, peerName string, addrs []string, budget time.Duration, validate func([]byte) error, cmdArgs ...string) (FetchResult, error) {
 	var res FetchResult
 	ctx, cancel := context.WithTimeout(ctx, budget)
@@ -253,6 +278,8 @@ func Call(ctx context.Context, p Paths, peerName string, addrs []string, budget 
 	return res, lastErr
 }
 
+// run sends one request to one address. Only the pinned host key is accepted. Stops another machine, or the other
+// server after an address moved, from answering as this peer (untested in this package).
 func run(ctx context.Context, p Paths, peerName, addr string, cmdArgs []string) ([]byte, error) {
 	os.MkdirAll(controlDir, 0o700)
 	args := []string{
@@ -298,6 +325,7 @@ func run(ctx context.Context, p Paths, peerName, addr string, cmdArgs []string) 
 	return out.Bytes(), nil
 }
 
+// limitWriter keeps up to n bytes. Stops a peer from filling the memory with an endless reply (untested).
 type limitWriter struct {
 	w      *bytes.Buffer
 	n      int
@@ -331,6 +359,8 @@ func clip(s string, n int) string {
 	return s
 }
 
+// --- Requests from a peer ---
+
 // Request is one parsed peer-api request.
 type Request struct {
 	Verb   string // status | dr-facts | lock
@@ -339,6 +369,7 @@ type Request struct {
 	Action string // acquire only
 }
 
+// The same rules as drlock.ValidID and drlock.Actions; keep them equal.
 var (
 	lockIDRE     = regexp.MustCompile(`^[a-z0-9][a-z0-9-]{0,39}$`)
 	lockActionRE = regexp.MustCompile(`^(drill|promote-dry-run|promote|demote)$`)
@@ -349,6 +380,7 @@ var (
 //	v1 status | v1 dr-facts | v1 lock acquire <id> <action> | v1 lock renew <id> | v1 lock release <id>
 //
 // No shell is involved anywhere; the lease length is fixed by the receiver (no time argument on the wire).
+// Stops a paired key from asking for anything else. Proven: peer_test.go TestParseCommandStrict.
 func ParseCommand(orig string) (Request, error) {
 	bad := Request{}
 	f := strings.Fields(orig)
@@ -365,6 +397,8 @@ func ParseCommand(orig string) (Request, error) {
 	}
 	return bad, errors.New("unsupported request")
 }
+
+// --- Reading and putting back the current pairing (undo of a failed pairing) ---
 
 // PinnedKey returns the host key currently pinned for name ("" when none).
 func PinnedKey(p Paths, name string) string {
@@ -393,6 +427,8 @@ func ManagedLine(path, name string) string {
 	}
 	return ""
 }
+
+// --- Shared ssh connections: one master per address, kept open between requests ---
 
 // controlDir/controlPath: short socket paths (sun_path is ~107 bytes; ssh adds a temp suffix while binding).
 const controlDir = "/var/run/ugssh"

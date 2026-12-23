@@ -1,3 +1,5 @@
+// Tests that an inventory pass that failed or ran out of time is an error, never an empty or partial inventory.
+
 package redfish
 
 import (

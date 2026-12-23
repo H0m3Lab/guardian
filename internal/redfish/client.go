@@ -1,4 +1,7 @@
 // Package redfish is a strictly read-only Redfish client: its transport refuses every method except GET.
+//
+// Called by internal/poller. client.go holds the request path and its safety checks, collect.go turns the answers into
+// status items. Everything the BMC answers is untrusted, including the links to follow.
 package redfish
 
 import (
@@ -23,6 +26,7 @@ import (
 var ErrNotGET = errors.New("redfish: read-only client refuses non-GET request")
 
 // getOnly wraps a RoundTripper and refuses every non-GET request before it leaves the process.
+// Stops a coding mistake from changing or restarting a server. Proven: client_test.go TestTransportRefusesNonGET
 type getOnly struct{ next http.RoundTripper }
 
 func (g getOnly) RoundTrip(r *http.Request) (*http.Response, error) {
@@ -32,6 +36,7 @@ func (g getOnly) RoundTrip(r *http.Request) (*http.Response, error) {
 	return g.next.RoundTrip(r)
 }
 
+// Client talks to one BMC with one account (basic login on every request, no session kept on the BMC).
 type Client struct {
 	base    *url.URL
 	user    string
@@ -64,6 +69,7 @@ func New(base, user, pass, pinSHA256 string) (*Client, error) {
 }
 
 // Get fetches path (an absolute Redfish path like /redfish/v1/Systems) into v.
+// Any status other than 200 comes back as an HTTPError. Errors never hold the password.
 func (c *Client) Get(ctx context.Context, path string, v any) error {
 	// links come from the BMC's own answers, so they are untrusted. Proven: client_test.go TestPathStaysInRedfish
 	p, q, _ := strings.Cut(path, "?")
@@ -84,6 +90,7 @@ func (c *Client) Get(ctx context.Context, path string, v any) error {
 		return scrub(err, c.pass)
 	}
 	defer resp.Body.Close()
+	// a broken or hostile BMC must not fill the memory (untested)
 	body, err := io.ReadAll(io.LimitReader(resp.Body, maxBody+1))
 	if err != nil {
 		return scrub(err, c.pass)
@@ -97,8 +104,10 @@ func (c *Client) Get(ctx context.Context, path string, v any) error {
 	return json.Unmarshal(body, v)
 }
 
+// maxBody is the largest answer accepted: 8 MiB.
 const maxBody = 8 << 20
 
+// HTTPError is an answer with a status other than 200. It names the path only: no host, no password.
 type HTTPError struct {
 	Code int
 	Path string
@@ -109,6 +118,7 @@ func (e *HTTPError) Error() string {
 }
 
 // scrub makes sure no error message can carry the password (e.g. inside a URL).
+// Proven: client_test.go TestErrorsNeverContainPassword
 func scrub(err error, secret string) error { return redact.Err(err, secret) }
 
 // Common Redfish shapes (only the fields we read).
@@ -118,10 +128,12 @@ type Status struct {
 	State        string `json:"State"`
 }
 
+// Link points to another Redfish resource. The BMC chooses the text, so Get checks it before use.
 type Link struct {
 	ID string `json:"@odata.id"`
 }
 
+// Collection is a Redfish list: only the links to its members.
 type Collection struct {
 	Members []Link `json:"Members"`
 }
@@ -131,6 +143,7 @@ var ErrPinMismatch = errors.New("redfish: BMC certificate does not match the pin
 
 // tlsConfig: BMCs use self-signed certificates, so chain verification is off; when a pin is configured the
 // leaf certificate must match it, checked during the handshake (before the request carries Authorization).
+// Stops another machine on the BMC's address from collecting the password. Proven: pin_test.go TestPinnedCertificate
 func tlsConfig(pin string) *tls.Config {
 	c := &tls.Config{InsecureSkipVerify: true, MinVersion: tls.VersionTLS12} //nolint:gosec // see comment
 	if pin != "" {

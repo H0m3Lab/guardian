@@ -1,3 +1,7 @@
+// view.go: the combined view of all servers: who measured what, how old it is, and the state of the DR pair.
+// Build is called by the daemon (cmd/guardian) for the page and the status file. Works in memory only. Untrusted: the
+// peers' reports (already checked by DecodeReport); a peer never outranks a good reading this server took itself.
+
 package cluster
 
 import (
@@ -8,6 +12,8 @@ import (
 	"github.com/H0m3Lab/guardian/internal/model"
 	"github.com/H0m3Lab/guardian/internal/poller"
 )
+
+// --- What the view is made of ---
 
 // PeerState is what this instance knows about one paired peer.
 type PeerState struct {
@@ -36,6 +42,7 @@ type Reading struct {
 	Note        string    `json:"note,omitempty"` // e.g. "not current: srv-b not reachable since 14:02"
 }
 
+// Instance is one Guardian (this one or a peer) and the state of the link to it.
 type Instance struct {
 	Name        string    `json:"name"`
 	Self        bool      `json:"self"`
@@ -52,6 +59,7 @@ type Instance struct {
 	Links []PeerLink `json:"links,omitempty"`
 }
 
+// ServerView is one server's card: its readings from every collector and the state they add up to.
 type ServerView struct {
 	Server    string        `json:"server"`
 	State     model.State   `json:"state"`
@@ -63,6 +71,7 @@ type ServerView struct {
 	Config    *PublicConfig `json:"config,omitempty"` // this server's own settings section (when it runs Guardian)
 }
 
+// View is everything the page shows.
 type View struct {
 	ThisServer  string          `json:"this_server"`
 	GeneratedAt time.Time       `json:"generated_at"`
@@ -88,13 +97,17 @@ type Self struct {
 	PeerAddresses          map[string][]string // paired servers: addresses confirmed at pairing
 }
 
+// --- Building the view ---
+
 // Build combines own data with every peer's last report.
+// A peer's times are moved to this server's clock first. Proven: cluster_test.go TestClockSkewDoesNotChangeAges.
 func Build(self Self, peers []PeerState, now time.Time) View {
 	v := View{ThisServer: self.Name, GeneratedAt: now, DR: map[string]bool{}}
 	byServer := map[string][]Reading{}
 	instances := map[string]*Instance{}
 	configs := map[string]*PublicConfig{}
 
+	// --- This server's own data ---
 	me := &Instance{Name: self.Name, Self: true, Status: "ok", Version: self.Version, LastOK: now, WebURL: self.Config.WebURL}
 	instances[self.Name] = me
 	sc := self.Config
@@ -109,6 +122,7 @@ func Build(self Self, peers []PeerState, now time.Time) View {
 		members[self.Name] = drobs.Member{Server: self.Name, Facts: self.DR, Reachable: true, GeneratedAt: now, FetchedAt: now}
 		v.DR[self.Name] = true
 	}
+	// --- Peers: their last reports, marked not current when the link is down ---
 	for _, p := range peers {
 		in := &Instance{Name: p.Name, Status: p.Status, LastOK: p.LastOK, LastAttempt: p.LastAttempt, Address: p.Address,
 			Error: p.Error, Tried: p.Tried}
@@ -141,6 +155,7 @@ func Build(self Self, peers []PeerState, now time.Time) View {
 		}
 	}
 
+	// --- One card per server ---
 	names := map[string]bool{}
 	for s := range byServer {
 		names[s] = true
@@ -181,6 +196,8 @@ func Build(self Self, peers []PeerState, now time.Time) View {
 				}
 			}
 		}
+		// A server whose Guardian does not answer is never plain healthy. Proven: cluster_test.go
+		// TestUnreachablePeerIsNeverCurrent, TestDaemonDownIsItsOwnState.
 		if in := instances[s]; in != nil && !in.Self && in.Status != "ok" {
 			sv.State = model.Worst(sv.State, model.Warning)
 			msg := "Guardian on " + s + " not reachable"
@@ -202,6 +219,7 @@ func Build(self Self, peers []PeerState, now time.Time) View {
 			v.Instances = append(v.Instances, *in)
 		}
 	}
+	// --- The DR pair ---
 	if pr := pairOf(self, members); pr != nil {
 		// the pair's own settings decide (never the viewing server's), so every server shows the same verdict
 		for i := range pr { // a member without DR facts: reachable or not is the instance's own link state
@@ -224,6 +242,7 @@ func Build(self Self, peers []PeerState, now time.Time) View {
 	return v
 }
 
+// serverOf returns the server a target belongs to, from its collector's own settings.
 func serverOf(c PublicConfig, targetID, fallback string) string {
 	for _, t := range c.Targets {
 		if t.ID == targetID {
@@ -234,6 +253,7 @@ func serverOf(c PublicConfig, targetID, fallback string) string {
 }
 
 // reading converts a collector's raw status to our clock and applies staleness + "not current".
+// Proven: cluster_test.go TestUnreachablePeerIsNeverCurrent, TestClockSkewDoesNotChangeAges.
 func reading(t model.TargetStatus, collector string, current bool, now time.Time, offset, limit time.Duration, asOf time.Time) Reading {
 	if !t.LastSuccess.IsZero() {
 		t.LastSuccess = t.LastSuccess.Add(offset)
@@ -254,6 +274,7 @@ func reading(t model.TargetStatus, collector string, current bool, now time.Time
 
 // pickBest marks, per target id, the reading the server card uses: this server's own current reading first (a peer
 // cannot cover it up), then current and good, then freshest.
+// Proven: cluster_test.go TestPeerCannotCoverUpOwnReading, TestEveryReadingNamesItsCollectorAndAge.
 func pickBest(rs []Reading, self string) {
 	score := func(r Reading) int {
 		switch {
@@ -285,8 +306,11 @@ func pickBest(rs []Reading, self string) {
 	}
 }
 
-// pairOf finds the DR pair: the member whose role is primary (or fenced/standby pointing at each other) and the
-// member its peer address belongs to.
+// pairOf finds the DR pair as [primary, standby]: a member that says it is primary and the owner of its peer address
+// or, when nobody says so, a standby and the owner of its peer address. nil when there is no pair.
+// Owners are looked up in this server's own settings. A server with a DR partner looks at itself and that partner
+// only, so other peers cannot take the pair over. Proven: cluster_test.go TestPairNotHijacked. A server that only
+// watches has to believe the roles its peers report.
 func pairOf(self Self, m map[string]drobs.Member) []drobs.Member {
 	owner := func(addr string) string {
 		for _, a := range self.Config.Addresses {

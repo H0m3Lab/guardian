@@ -1,3 +1,5 @@
+// Tests for provenBMC (drdaemon.go): which BMC readings may count as proof that the other server is off.
+
 package main
 
 import (
@@ -13,6 +15,7 @@ func TestOnlyProvenBMCCountsAsOff(t *testing.T) {
 		t    config.Target
 		want bool
 	}{
+		// Redfish: only https with a pinned certificate. IPMI: the password proves both sides. Another target's id never counts.
 		{config.Target{ID: "x", Type: "redfish", URL: "https://192.0.2.5"}, false},
 		{config.Target{ID: "x", Type: "redfish", URL: "http://192.0.2.5", TLSSHA256: pin}, false},
 		{config.Target{ID: "x", Type: "redfish", URL: "https://192.0.2.5", TLSSHA256: pin}, true},

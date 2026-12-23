@@ -1,3 +1,10 @@
+// facts.go: collects this server's own DR facts.
+// Called by the daemon every few minutes (collectDR in cmd/guardian/daemon.go). Reads the role, peer and schedule
+// files, Unraid settings, the DR scripts, their state files and log; runs a few read-only zfs, zpool and docker
+// commands. Writes nothing.
+// Untrusted: the content of those files and the command output. The facts go into the report peers read, so no secret
+// may get in.
+
 package drobs
 
 import (
@@ -19,6 +26,8 @@ import (
 	"time"
 )
 
+// --- Commands: read-only allowlist ---
+
 // Runner executes the few read-only commands the observer uses. The real one enforces the allowlist.
 type Runner interface {
 	Run(ctx context.Context, name string, args ...string) ([]byte, error)
@@ -28,6 +37,8 @@ type Runner interface {
 var ErrNotAllowed = errors.New("command not allowed: the observer only lists and reads")
 
 // Allowed is the read-only allowlist: zfs list/get, zpool list, docker ps. Everything else is refused.
+// Stops the observer from ever changing a pool or a container. Proven: drobs_test.go
+// TestCollectIsReadOnlyAndSkipsPoolWhenNotAllowed.
 func Allowed(name string, args []string) bool {
 	if len(args) == 0 {
 		return false
@@ -46,6 +57,7 @@ func Allowed(name string, args []string) bool {
 // ExecRunner runs allowlisted commands with a hard timeout, from "/", with a fixed PATH.
 type ExecRunner struct{ Timeout time.Duration }
 
+// Run checks the allowlist before anything starts.
 func (r ExecRunner) Run(ctx context.Context, name string, args ...string) ([]byte, error) {
 	if !Allowed(name, args) {
 		return nil, ErrNotAllowed
@@ -67,6 +79,8 @@ func (r ExecRunner) Run(ctx context.Context, name string, args ...string) ([]byt
 	return out, err
 }
 
+// --- What is collected ---
+
 // Settings for one collection (from the local DR config plus the daemon's state).
 type Settings struct {
 	Root        string // filesystem prefix ("" in production; a temp dir in tests)
@@ -77,6 +91,7 @@ type Settings struct {
 	ManagedMark string
 }
 
+// Snap is one replication snapshot. The GUID stays the same on both servers; the name alone proves nothing.
 type Snap struct {
 	Name      string    `json:"name"`
 	GUID      string    `json:"guid"`
@@ -84,6 +99,7 @@ type Snap struct {
 	Creation  time.Time `json:"creation"`
 }
 
+// Dataset is one replicated dataset on this server.
 type Dataset struct {
 	Name     string `json:"name"`
 	Set      string `json:"set"` // frequent | nightly
@@ -92,11 +108,13 @@ type Dataset struct {
 	Error    string `json:"error,omitempty"`
 }
 
+// StateEntry is the last snapshot replicate.sh sent for a dataset, and when.
 type StateEntry struct {
 	Snap string    `json:"snap"`
 	At   time.Time `json:"at"`
 }
 
+// Job is one line of the DR schedule with its previous and next run.
 type Job struct {
 	Spec    string    `json:"spec"`
 	Script  string    `json:"script"`
@@ -106,6 +124,8 @@ type Job struct {
 	Error   string    `json:"error,omitempty"`
 	Managed string    `json:"managed,omitempty"` // Phase B job name
 }
+
+// --- Collecting ---
 
 // Facts is everything one server observes about its own DR state. All times are this server's clock.
 type Facts struct {
@@ -147,6 +167,8 @@ type Facts struct {
 }
 
 // Collect gathers Facts. It never writes and never executes anything outside the allowlist.
+// A part that cannot be read stays empty; some of these failures are also listed in Errors. Proven (changes no file,
+// allowed commands only): drobs_test.go TestCollectIsReadOnlyAndSkipsPoolWhenNotAllowed.
 func Collect(ctx context.Context, s Settings, r Runner, now time.Time) *Facts {
 	f := &Facts{ObservedAt: now, Lib: map[string]string{}, Scripts: map[string]string{}, State: map[string]StateEntry{},
 		Failing: map[string]string{}, Jobs: []Job{}, Datasets: []Dataset{}, ResumeTokens: []string{}, Plugins: []string{},
@@ -155,6 +177,7 @@ func Collect(ctx context.Context, s Settings, r Runner, now time.Time) *Facts {
 	errf := func(format string, a ...any) { f.Errors = append(f.Errors, fmt.Sprintf(format, a...)) }
 	hl := s.DRDir
 
+	// --- Flash: role, schedule, plugins, license, services, SSH keys ---
 	f.Role = strings.TrimSpace(readSmall(p(hl + "/role")))
 	f.PeerAddress = strings.TrimSpace(readSmall(p(hl + "/peer")))
 	f.BootGuardMD5 = md5File(p(hl + "/boot-guard.sh"))
@@ -187,6 +210,9 @@ func Collect(ctx context.Context, s Settings, r Runner, now time.Time) *Facts {
 	f.StandbyKey = keyFingerprint(readSmall(p("/root/.ssh/id_ed25519_standby.pub")))
 	f.AuthorizedKeys = authorizedFingerprints(readSmall(p("/boot/config/ssh/root/authorized_keys")), s.ManagedMark)
 
+	// --- Pool: only while the array is started ---
+	// Reading the pool while the array stops could keep it from unmounting. Proven (not allowed = no command, no pool
+	// read): drobs_test.go TestCollectIsReadOnlyAndSkipsPoolWhenNotAllowed.
 	mdStarted := strings.Contains(readSmall(p("/var/local/emhttp/var.ini")), `mdState="STARTED"`)
 	if !s.PoolAllowed || !mdStarted {
 		return f // array not started (or stopping): no pool reads at all
@@ -209,6 +235,7 @@ func Collect(ctx context.Context, s Settings, r Runner, now time.Time) *Facts {
 			f.Scripts[filepath.Base(x)] = md5File(x)
 		}
 	}
+	// The name goes into commands and paths, so anything but a plain name stops here (untested).
 	pool := f.Lib["POOL"]
 	if pool == "" || !zfsNameRe.MatchString(pool) {
 		errf("POOL not parsed from %s", src)
@@ -223,6 +250,7 @@ func Collect(ctx context.Context, s Settings, r Runner, now time.Time) *Facts {
 		errf("zpool list %s: %v", pool, err)
 		return f
 	}
+	// A resume token means a receive was cut off half-way.
 	if out, err := r.Run(ctx, "zfs", "get", "-H", "-o", "name,value", "-r", "receive_resume_token", pool); err == nil {
 		for _, l := range strings.Split(string(out), "\n") {
 			fs := strings.Fields(l)
@@ -241,6 +269,7 @@ func Collect(ctx context.Context, s Settings, r Runner, now time.Time) *Facts {
 			f.Datasets = append(f.Datasets, dataset(ctx, r, pool, ds, set.name))
 		}
 	}
+	// --- State files of replicate.sh and sync-config.sh ---
 	if st := f.Lib["STATE"]; st != "" {
 		for _, d := range f.Datasets {
 			if txt := readSmall(p(st + "/" + d.Name)); txt != "" {
@@ -261,10 +290,12 @@ func Collect(ctx context.Context, s Settings, r Runner, now time.Time) *Facts {
 			f.SyncOK = time.Unix(sec, 0).UTC()
 		}
 	}
+	// --- Exported container images: listed in the manifest, present on this server? ---
 	if out := f.Lib["OUT"]; out != "" {
 		man := readSmall(p(out + "/images/manifest.tsv"))
 		for _, l := range strings.Split(man, "\n") {
 			fs := strings.Split(l, "\t")
+			// Stops a manifest line from pointing outside the images folder (untested).
 			if len(fs) < 3 || fs[2] == "" || strings.Contains(fs[2], "/") {
 				continue
 			}
@@ -274,6 +305,7 @@ func Collect(ctx context.Context, s Settings, r Runner, now time.Time) *Facts {
 			}
 		}
 	}
+	// --- Last standby-check.sh run; the standby logs to /var/log because its pool is read-only ---
 	logPath := "/var/log/standby-check.log"
 	if f.Role == "primary" && f.Lib["LOGDIR"] != "" {
 		logPath = f.Lib["LOGDIR"] + "/standby-check.log"
@@ -281,6 +313,7 @@ func Collect(ctx context.Context, s Settings, r Runner, now time.Time) *Facts {
 	if txt, err := ReadTail(p(logPath), 64<<10); err == nil {
 		f.LastCheck = ParseCheckLog(txt, time.Local)
 	}
+	// --- Running containers ---
 	if f.DockerEnabled == "yes" {
 		if out, err := r.Run(ctx, "docker", "ps", "--format", "{{.Names}}"); err == nil {
 			for _, n := range strings.Fields(string(out)) {
@@ -292,8 +325,10 @@ func Collect(ctx context.Context, s Settings, r Runner, now time.Time) *Facts {
 	return f
 }
 
+// zfsNameRe: one pool or dataset name, no slash. It cannot start with "-", so a command never takes it for an option.
 var zfsNameRe = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}$`)
 
+// dataset reads the last 12 replication snapshots of one dataset and whether it is read-only.
 func dataset(ctx context.Context, r Runner, pool, ds, set string) Dataset {
 	d := Dataset{Name: ds, Set: set, Snaps: []Snap{}}
 	full := pool + "/" + ds
@@ -324,6 +359,7 @@ func dataset(ctx context.Context, r Runner, pool, ds, set string) Dataset {
 	return d
 }
 
+// readSmall returns up to 256 KiB of a file, or "" when it cannot be read.
 func readSmall(path string) string {
 	f, err := os.Open(path)
 	if err != nil {
@@ -368,6 +404,8 @@ func keyFingerprint(line string) string {
 	return ""
 }
 
+// authorizedFingerprints lists the keys root accepts, without Guardian's own peer lines. Only fingerprints leave the
+// server. Options such as from= are not looked at.
 func authorizedFingerprints(text, managedMark string) []string {
 	var out []string
 	for _, l := range strings.Split(text, "\n") {

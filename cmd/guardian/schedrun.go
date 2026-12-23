@@ -4,6 +4,9 @@ package main
 // same script with the same arguments the old cron line ran, records the run, and exits with the script's exit code so
 // the after-success command on the cron line (for example a monitoring heartbeat) behaves exactly as before.
 
+// Called by cron as root. Reads the settings, the pause flag, the DR lock and the scripts; runs one script; writes one
+// line to jobs.jsonl. The only argument is a job name from a fixed list. Untrusted input: the script's output.
+
 import (
 	"bufio"
 	"errors"
@@ -33,6 +36,8 @@ const exitUnsafe = 72
 // childEnv is the whole environment DR scripts and helpers get (nothing of the caller's is passed on).
 var childEnv = []string{"PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin", "HOME=/root", "LANG=C"}
 
+// --- Pause flag and job history ---
+
 // pausedFlag exists while the DR schedule is paused on this server.
 func pausedFlag(cfgPath string) string {
 	return filepath.Join(filepath.Dir(cfgPath), "schedule-paused")
@@ -59,11 +64,18 @@ func jobsDir(cfg *config.Config) string {
 	return "/var/log/guardian"
 }
 
+// --- One scheduled run ---
+
+// schedRun returns the script's exit code (70 becomes exitScript70), or exitPaused / exitUnsafe when it was skipped or
+// refused. Exit 70 (sched.ExitCannotRun) tells the cron line to run the plain script itself, so a broken Guardian never
+// stops replication.
 func schedRun(cfgPath string, args []string) int {
 	if len(args) != 1 {
 		fmt.Fprintln(os.Stderr, "usage: guardian run frequent|nightly|sync|check")
 		return 2
 	}
+	// Stops cron text from naming any other script. Proven: sched_test.go TestParseManagedLineRejectsUnknownJob (the job
+	// list; this call itself: untested).
 	job, ok := sched.Lookup(args[0])
 	if !ok {
 		fmt.Fprintln(os.Stderr, "unknown job")
@@ -101,6 +113,7 @@ func schedRun(cfgPath string, args []string) int {
 		return exitUnsafe
 	}
 
+	// --- Run it, keep the last lines only when it failed ---
 	red := dr.NewRedactor(dr.EnvSecrets(poolProjects(dir, drDir(cfg))))
 	cmd := exec.Command(filepath.Join(dir, job.Script), job.Args...)
 	cmd.Dir, cmd.Env = "/", childEnv
@@ -134,7 +147,10 @@ func schedRun(cfgPath string, args []string) int {
 	return rec.Exit
 }
 
+// --- History and output helpers ---
+
 // appendJobRun adds one record under an exclusive lock (two jobs often finish in the same minute: 01:45, 07:00).
+// The lock is a separate file because the log itself can be rewritten when it gets too big. Any failure drops the record.
 func appendJobRun(dir string, rec JobRun) {
 	st, err := store.Open(dir)
 	if err != nil {
@@ -152,6 +168,7 @@ func appendJobRun(dir string, rec JobRun) {
 }
 
 // lastLines returns the last n lines of the file (read from at most its last 64 KB), secrets hidden.
+// Reading starts in the middle of a big file, so the first line can be only a part of one.
 func lastLines(path string, n int, red *dr.Redactor) []string {
 	f, err := os.Open(path)
 	if err != nil {
@@ -174,6 +191,7 @@ func lastLines(path string, n int, red *dr.Redactor) []string {
 }
 
 // poolProjects: <pool>/projects from the DR settings (dr.conf or standby-lib.sh), for the .env secret list.
+// Settings that cannot be read give nil: the output is then filtered by shape only.
 func poolProjects(scriptsDir, drDir string) []string {
 	v, _, _, err := drobs.ReadLib("/", scriptsDir, drDir)
 	if err != nil {

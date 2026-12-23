@@ -1,3 +1,5 @@
+// Tests for Argv (drdaemon.go): the only place a DR command line is made.
+
 package main
 
 import (
@@ -7,6 +9,7 @@ import (
 	"github.com/H0m3Lab/guardian/internal/dr"
 )
 
+// Every allowed request gives exactly one known command line; anything else gives an error and no command.
 func TestArgvOnlyFromEnum(t *testing.T) {
 	ok := map[string]dr.Request{
 		"standby-verify.sh":                {Action: dr.Drill},

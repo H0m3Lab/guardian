@@ -1,3 +1,6 @@
+// Guards the read-only rule of ipmi.go by reading its source text. Every match counts, comments included, so ipmi.go
+// must not even mention a forbidden call.
+
 package ipmi
 
 import (
@@ -21,6 +24,7 @@ func TestOnlyReadOnlyClientCalls(t *testing.T) {
 		"GetSensors": true, "GetDCMIPowerReading": true, "GetChassisStatus": true,
 		"GetSELInfo": true, "GetSELEntries": true,
 	}
+	// matches calls on the stored reader (k.c.X) and on a freshly made client (c.X)
 	re := regexp.MustCompile(`k\.c\.([A-Za-z0-9_]+)\(|\bc\.([A-Z][A-Za-z0-9_]+)\(`)
 	for _, m := range re.FindAllStringSubmatch(string(src), -1) {
 		name := m[1] + m[2]

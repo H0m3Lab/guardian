@@ -1,3 +1,7 @@
+// The optional Stackbrief status file (docs/status-summary-v1.md) and the reader of the observer comparison log.
+// Called from the observer loop and when the settings change. Writes one JSON file under /mnt, at a path the admin
+// chose. The daemon is root and others may write in that share, so the path itself is treated as untrusted.
+
 package main
 
 import (
@@ -17,8 +21,10 @@ import (
 	"github.com/H0m3Lab/guardian/internal/config"
 )
 
+// logf writes to the daemon's log.
 func logf(format string, a ...any) { log.Printf(format, a...) }
 
+// ctxOrBackground is the daemon's own context: work started by a request must outlive that request.
 func (d *daemon) ctxOrBackground() context.Context {
 	if d.ctx != nil {
 		return d.ctx
@@ -26,9 +32,12 @@ func (d *daemon) ctxOrBackground() context.Context {
 	return context.Background()
 }
 
+// --- Building the summary ---
+
 // SummaryKind marks files Guardian wrote; only such a file is ever removed (docs/status-summary-v1.md).
 const SummaryKind = "guardian-status/1"
 
+// summary is the file's content; readers depend on these names (schema guardian-status/1).
 type summary struct {
 	Kind        string    `json:"kind"`
 	Source      string    `json:"source"`
@@ -39,8 +48,10 @@ type summary struct {
 	Lines       []string  `json:"lines"`
 }
 
+// buildSummary turns the combined view into one state, one headline and a few lines. The worst state wins.
 func buildSummary(v cluster.View, now time.Time) summary {
 	s := summary{Kind: SummaryKind, Source: "Guardian", Server: v.ThisServer, GeneratedAt: now.UTC(), State: "ok", Lines: []string{}}
+	// same order as model.rank
 	rank := map[string]int{"ok": 0, "unknown": 1, "warning": 2, "stale": 3, "unreachable": 4, "critical": 5}
 	bump := func(st string) {
 		if rank[st] > rank[s.State] {
@@ -60,6 +71,7 @@ func buildSummary(v cluster.View, now time.Time) summary {
 		}
 	}
 	if v.Pair != nil {
+		// not knowing how replication is doing is worth a warning, not a shrug
 		st := v.Pair.State
 		if st == "unknown" {
 			st = "warning"
@@ -70,6 +82,7 @@ func buildSummary(v cluster.View, now time.Time) summary {
 			bad++
 		}
 	}
+	// an unreachable Guardian gets its own line, but does not count in the headline
 	for _, in := range v.Instances {
 		if !in.Self && in.Status != "ok" {
 			s.Lines = append(s.Lines, fmt.Sprintf("Guardian on %s: %s (last seen %s)", in.Name, in.Status, lastSeen(in.LastOK)))
@@ -86,6 +99,7 @@ func buildSummary(v cluster.View, now time.Time) summary {
 	return s
 }
 
+// lastSeen is the time in this server's own time zone, or "never".
 func lastSeen(t time.Time) string {
 	if t.IsZero() {
 		return "never"
@@ -93,7 +107,11 @@ func lastSeen(t time.Time) string {
 	return t.Local().Format("Jan 2 15:04")
 }
 
+// --- Writing and removing the file ---
+
 // writeSummary writes the optional Stackbrief status file (off by default) atomically, never through a symlink.
+// Stops root from writing outside the share through a link or "..". Proven: config_test.go TestOutputPathsRefuseSymlinks,
+// TestWriteStaysInsideShare. Failure is only logged; the next round tries again.
 func (d *daemon) writeSummary() {
 	cfg := d.config()
 	if !cfg.Stackbrief.Enabled || cfg.Stackbrief.Path == "" {
@@ -112,6 +130,9 @@ func (d *daemon) writeSummary() {
 }
 
 // removeSummary deletes the status file only if it is a regular file Guardian wrote.
+// Stops the daemon from deleting somebody else's file at that path: it must carry our "kind" and be small. (untested)
+// A path that leads through a link is left alone, and RemoveInside keeps the delete inside the share
+// (Proven: config_test.go TestWriteStaysInsideShare).
 func removeSummary(path string) {
 	if config.ValidOutputPath(path, false) != nil || config.NoSymlinks(path) != nil {
 		return
@@ -129,6 +150,9 @@ func removeSummary(path string) {
 	}
 }
 
+// --- Observer comparison log (gate.jsonl) ---
+
+// gateRecord is one line: what Guardian saw next to what standby-check said, for one standby-check run.
 type gateRecord struct {
 	RecordedAt time.Time        `json:"recorded_at"`
 	Agreement  *drobs.Agreement `json:"agreement"`
@@ -137,6 +161,7 @@ type gateRecord struct {
 }
 
 // readGate returns the newest n M2 gate records (observer vs standby-check, one per standby-check run).
+// Newest first. No file or damaged lines: fewer records, never an error.
 func readGate(dir string, n int) []gateRecord {
 	txt, err := drobs.ReadTail(filepath.Join(dir, "gate.jsonl"), 64<<10)
 	if err != nil {

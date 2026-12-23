@@ -1,4 +1,7 @@
 // Package host reads this Unraid server's own disk and ZFS pool health (read-only: state files + zpool list).
+//
+// Called by internal/poller for targets of type "host". Reads Unraid's own state file and runs `zpool list`, so no disk
+// is asked anything directly. It changes nothing on the server.
 package host
 
 import (
@@ -17,11 +20,15 @@ import (
 var DisksINI = "/var/local/emhttp/disks.ini"
 
 // Collect returns one item per array/pool disk plus one per ZFS pool.
+// Returns an error only when both sources fail. When one fails, the items of the other are returned and nothing says
+// that a part is missing (a server without ZFS has no zpool command, so that alone is normal).
 func Collect(ctx context.Context, src string, now time.Time) ([]model.Item, error) {
 	var items []model.Item
+	// --- Array and pool disks, from Unraid's state file ---
 	disks, err := parseDisksINI(DisksINI)
 	if err == nil {
 		for _, d := range disks {
+			// Empty slots are listed too and are skipped. That includes a slot whose disk is disabled and gone (DISK_NP_DSBL).
 			if d["device"] == "" || d["status"] == "DISK_NP" || d["status"] == "DISK_NP_DSBL" {
 				continue
 			}
@@ -29,23 +36,27 @@ func Collect(ctx context.Context, src string, now time.Time) ([]model.Item, erro
 			st := model.OK
 			txt := d["status"]
 			color := d["color"]
+			// Unraid's own status colour: red = disabled or failed, yellow = its contents are not trusted yet (e.g. a rebuild)
 			switch {
 			case strings.HasPrefix(color, "red"):
 				st = model.Critical
 			case strings.HasPrefix(color, "yellow"):
 				st = model.Warning
 			}
+			// read or write errors are a warning even when Unraid still shows the disk as good
 			if n, _ := strconv.Atoi(d["numErrors"]); n > 0 {
 				st = model.Worst(st, model.Warning)
 				txt += ", " + d["numErrors"] + " errors"
 			}
 			it := model.Item{Kind: "disk", Name: name + " (" + d["device"] + ")", State: st, Text: strings.TrimSpace(d["id"] + " " + txt), Observed: now, Source: src}
+			// a disk that is spun down has "*" here: no temperature then, and we never wake it to get one
 			if t, err := strconv.ParseFloat(d["temp"], 64); err == nil {
 				it.Value, it.Unit = &t, "°C"
 			}
 			items = append(items, it)
 		}
 	}
+	// --- ZFS pools ---
 	out, zerr := exec.CommandContext(ctx, "zpool", "list", "-H", "-o", "name,health,capacity").Output()
 	if zerr == nil {
 		sc := bufio.NewScanner(strings.NewReader(string(out)))
@@ -55,6 +66,7 @@ func Collect(ctx context.Context, src string, now time.Time) ([]model.Item, erro
 				continue
 			}
 			st := model.OK
+			// DEGRADED still works, with less redundancy; anything else (FAULTED, UNAVAIL, SUSPENDED ...) does not
 			switch f[1] {
 			case "ONLINE":
 			case "DEGRADED":
@@ -71,6 +83,7 @@ func Collect(ctx context.Context, src string, now time.Time) ([]model.Item, erro
 	return items, nil
 }
 
+// parseDisksINI reads the ["name"] sections with key="value" lines into one map per disk, in file order.
 func parseDisksINI(path string) ([]map[string]string, error) {
 	f, err := os.Open(path)
 	if err != nil {

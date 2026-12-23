@@ -1,3 +1,6 @@
+// drlock_test.go: tests who may take, renew, release and override the DR lock, with a fake clock and fake processes.
+// The lock file is in a temp folder; no DR script runs.
+
 package drlock
 
 import (
@@ -9,9 +12,12 @@ import (
 	"time"
 )
 
+// store is the lock of server srv-b with a clock the test moves.
 func store(t *testing.T, now *time.Time) Store {
 	return Store{Path: filepath.Join(t.TempDir(), "dr.lock"), Self: "srv-b", Now: func() time.Time { return *now }}
 }
+
+// --- One holder at a time ---
 
 func TestAcquireRenewRelease(t *testing.T) {
 	now := time.Date(2026, 12, 9, 12, 0, 0, 0, time.UTC)
@@ -54,6 +60,7 @@ func TestAcquireRenewRelease(t *testing.T) {
 	}
 }
 
+// This server's own lease (no runner attached) is free once it expires; the old holder cannot come back after that.
 func TestExpiry(t *testing.T) {
 	now := time.Date(2026, 12, 9, 12, 0, 0, 0, time.UTC)
 	s := store(t, &now)
@@ -76,6 +83,7 @@ func TestExpiry(t *testing.T) {
 	}
 }
 
+// Malformed ids, holders and lease lengths and unknown actions are refused.
 func TestValidation(t *testing.T) {
 	now := time.Now()
 	s := store(t, &now)
@@ -104,6 +112,7 @@ func TestDamagedFileIsFree(t *testing.T) {
 	}
 }
 
+// Twenty callers at once: only one id ends up with the lock.
 func TestConcurrentAcquireOneWins(t *testing.T) {
 	now := time.Now()
 	s := store(t, &now)
@@ -130,6 +139,9 @@ func TestConcurrentAcquireOneWins(t *testing.T) {
 	}
 }
 
+// --- Both servers: all or nothing ---
+
+// fakeMember is a server that grants or refuses the lock and logs the calls.
 type fakeMember struct {
 	name   string
 	refuse bool
@@ -152,6 +164,7 @@ func (f *fakeMember) Release(id string) error {
 	return nil
 }
 
+// Locks are taken in name order; one refusal gives back what was already taken.
 func TestAcquireAllOrderAndRollback(t *testing.T) {
 	var log []string
 	a := &fakeMember{name: "srv-a", log: &log}
@@ -173,6 +186,9 @@ func TestAcquireAllOrderAndRollback(t *testing.T) {
 	}
 }
 
+// --- Stale leases and running processes ---
+
+// The pair member may still be running after its lease expired, so only override takes it.
 func TestPeerLeaseGoesStaleNotFree(t *testing.T) {
 	now := time.Date(2026, 12, 9, 12, 0, 0, 0, time.UTC)
 	s := store(t, &now) // Self = srv-b
@@ -193,6 +209,7 @@ func TestPeerLeaseGoesStaleNotFree(t *testing.T) {
 	}
 }
 
+// A live runner holds the lock past its lease and cannot be overridden by anyone.
 func TestLocalRunnerHoldsWhileAlive(t *testing.T) {
 	now := time.Date(2026, 12, 9, 12, 0, 0, 0, time.UTC)
 	s := store(t, &now)
@@ -227,6 +244,7 @@ func TestProcStartSelf(t *testing.T) {
 	}
 }
 
+// With the runner killed, the running DR script still holds the lock.
 func TestScriptGroupHoldsAfterRunnerDies(t *testing.T) {
 	now := time.Date(2026, 12, 9, 12, 0, 0, 0, time.UTC)
 	s := store(t, &now)

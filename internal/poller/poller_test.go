@@ -1,3 +1,5 @@
+// Tests for the state rules: old data is never healthy, critical problems come first, unknown items do not count.
+
 package poller
 
 import (
@@ -7,6 +9,7 @@ import (
 	"github.com/H0m3Lab/guardian/internal/model"
 )
 
+// t0 is the fixed "now" of these tests.
 var t0 = time.Date(2026, 11, 25, 12, 0, 0, 0, time.UTC)
 
 func TestStaleAndUnreachableNeverOK(t *testing.T) {

@@ -9,6 +9,7 @@
 mkdir -p "$LOGDIR"; LOG=$LOGDIR/standby-seed.log
 exec > >(tee -a "$LOG") 2>&1
 TS=$(date +%Y%m%d-%H%M%S); FAILS=""
+# --- Per dataset: skip a complete copy, report an incomplete one, else send everything ---------------------------------
 for ds in $ALL_DS; do
   src=$POOL/$ds
   if peer "zfs list -H $src" >/dev/null 2>&1; then
@@ -25,14 +26,17 @@ for ds in $ALL_DS; do
     continue
   fi
   zfs snapshot -r "$src@repl-$TS" || { log "snapshot $ds FAILED"; FAILS="$FAILS $ds"; continue; }
+  # dry run (-n) only to show the size in the log
   size=$(zfs send -R -c -n -P "$src@repl-$TS" 2>/dev/null | awk '/^size/{print $2}')
   log "$ds start ($(numfmt --to=iec ${size:-0}))"
   if zfs send -R -c "$src@repl-$TS" | mbuffer -q -m 1G | peer "mbuffer -q -m 1G | zfs recv -s -u -o readonly=on $src"; then
     log "$ds done"
   else
+    # take back the snapshot of this failed try
     log "$ds FAILED"; FAILS="$FAILS $ds"; zfs destroy -r "$src@repl-$TS"
   fi
 done
+# --- Mount and show the result on the peer -----------------------------------------------------------------------------
 peer "zfs mount -a; zfs list -o name,used,readonly -r $POOL"
 [ -z "$FAILS" ] || { log "seed NOT complete:$FAILS"; exit 1; }
 log "seed finished"

@@ -1,3 +1,5 @@
+// Tests for the API routes with a fake backend: methods, the action list, the size limit, and the socket's mode.
+
 package api
 
 import (
@@ -13,8 +15,10 @@ import (
 	"github.com/H0m3Lab/guardian/internal/model"
 )
 
+// canary is a made-up secret that must not show up in a reply.
 const canary = "CANARY-7d2e-not-a-real-secret"
 
+// fakeSrc is the fake backend. It counts the actions that reach it and refuses a body that contains "bad".
 type fakeSrc struct{ posted []string }
 
 func (fakeSrc) View() any {
@@ -77,6 +81,8 @@ func TestActionsArePOSTOnlyAllowlistedAndLimited(t *testing.T) {
 	}
 }
 
+// Looks for the canary and the word "password" in the status reply. The fake backend never holds the canary, so this
+// only shows that the API itself adds nothing; it does not test the real daemon's data.
 func TestStatusCarriesNoSecret(t *testing.T) {
 	rr := httptest.NewRecorder()
 	Handler(&fakeSrc{}).ServeHTTP(rr, httptest.NewRequest(http.MethodGet, "/v1/status", nil))

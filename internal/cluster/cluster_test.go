@@ -1,3 +1,6 @@
+// cluster_test.go: tests the checks on a peer's report, the combined view, and pulling peers.
+// Peers, clocks and the network are made up.
+
 package cluster
 
 import (
@@ -16,6 +19,9 @@ import (
 
 var t0 = time.Date(2026, 11, 25, 12, 0, 0, 0, time.UTC)
 
+// --- Test data ---
+
+// report is a valid report of server with these readings; the server part of a target id is the text before the "-".
 func report(server string, gen time.Time, ts ...model.TargetStatus) Report {
 	r := Report{Schema: ReportSchema, Server: server, Version: "t", GeneratedAt: gen, Targets: ts, Peers: []PeerLink{},
 		Config: PublicConfig{Addresses: []string{}, Targets: []PublicTarget{}, Peers: []string{}, StaleFactor: 3,
@@ -27,9 +33,12 @@ func report(server string, gen time.Time, ts ...model.TargetStatus) Report {
 	return r
 }
 
+// ts is one reading of target id, collected by "by".
 func ts(id, by string, st model.State, last time.Time) model.TargetStatus {
 	return model.TargetStatus{TargetID: id, Kind: "host", PolledBy: by, State: st, LastSuccess: last, LastAttempt: last, Items: []model.Item{}}
 }
+
+// --- A peer's report is checked and cleaned ---
 
 func TestDecodeReportRejectsAndCleans(t *testing.T) {
 	ok := report("b", t0, ts("b-host", "b", model.OK, t0))
@@ -69,6 +78,9 @@ func TestDecodeReportRejectsAndCleans(t *testing.T) {
 	}
 }
 
+// --- The combined view ---
+
+// selfOf is this instance's own data with these readings.
 func selfOf(name string, targets ...model.TargetStatus) Self {
 	pc := PublicConfig{Addresses: []string{}, Targets: []PublicTarget{}}
 	for _, t := range targets {
@@ -77,6 +89,7 @@ func selfOf(name string, targets ...model.TargetStatus) Self {
 	return Self{Name: name, Config: pc, Targets: targets, StaleLimit: 15 * time.Minute}
 }
 
+// find returns one server's card.
 func find(v View, server string) ServerView {
 	for _, s := range v.Servers {
 		if s.Server == server {
@@ -86,6 +99,7 @@ func find(v View, server string) ServerView {
 	return ServerView{}
 }
 
+// Each reading keeps its collector and age, and one per target is marked best: this server's own when it is good.
 func TestEveryReadingNamesItsCollectorAndAge(t *testing.T) {
 	self := selfOf("a", ts("a-host", "a", model.OK, t0.Add(-time.Minute)), ts("c-bmc", "a", model.OK, t0.Add(-2*time.Minute)))
 	rb := report("b", t0.Add(-30*time.Second), ts("b-host", "b", model.OK, t0.Add(-90*time.Second)), ts("c-bmc", "b", model.OK, t0.Add(-60*time.Second)))
@@ -145,6 +159,7 @@ func TestUnreachablePeerIsNeverCurrent(t *testing.T) {
 	}
 }
 
+// The peer's clock may be ten minutes off either way; the age stays right.
 func TestClockSkewDoesNotChangeAges(t *testing.T) {
 	self := selfOf("a")
 	for _, skew := range []time.Duration{-10 * time.Minute, 0, 10 * time.Minute} {
@@ -169,6 +184,9 @@ func TestDaemonDownIsItsOwnState(t *testing.T) {
 	}
 }
 
+// --- Pulling ---
+
+// fakeSaver keeps saved states in memory.
 type fakeSaver struct {
 	mu sync.Mutex
 	m  map[string][]byte
@@ -235,6 +253,8 @@ func TestSlowPeerDoesNotDelayOthersAndAddressFailover(t *testing.T) {
 	}
 }
 
+// --- A hostile peer ---
+
 func TestPeerCannotCoverUpOwnReading(t *testing.T) {
 	self := selfOf("a", ts("a-host", "a", model.Critical, t0.Add(-5*time.Minute)))
 	rb := report("b", t0, ts("a-host", "b", model.OK, t0)) // hostile: "all fine", age 0
@@ -244,6 +264,7 @@ func TestPeerCannotCoverUpOwnReading(t *testing.T) {
 	}
 }
 
+// A third server that claims to be primary and to own the standby's address does not get into the pair.
 func TestPairNotHijacked(t *testing.T) {
 	facts := func(role, peer string, allow ...string) *drobs.Facts {
 		return &drobs.Facts{Role: role, PeerAddress: peer, AllowStandbyContainers: allow}
@@ -268,6 +289,7 @@ func TestPairNotHijacked(t *testing.T) {
 	}
 }
 
+// Bad links and container patterns are removed; the rest of the report stays usable.
 func TestReportWithBadLinkOrPatternIsCleaned(t *testing.T) {
 	for _, u := range []string{"javascript:alert(1)", "data:text/html,x", "https://user:pw@192.0.2.1"} {
 		r := report("b", t0)

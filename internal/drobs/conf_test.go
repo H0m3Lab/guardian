@@ -1,3 +1,5 @@
+// conf_test.go: tests how the DR settings are read from dr.conf, and the fallback to standby-lib.sh.
+
 package drobs
 
 import (
@@ -6,6 +8,7 @@ import (
 	"testing"
 )
 
+// confFixture is a dr.conf with a made-up secret that must not leave the parser.
 const confFixture = `# Guardian DR settings
 POOL="tank2"
 FREQ_DS="appdata projects"   # every 15 min
@@ -16,6 +19,7 @@ APPS="proxy db web"
 API_TOKEN="do-not-leak"
 `
 
+// Missing settings get the scripts' defaults; settings outside the allowlist never come out.
 func TestLibFromConfDefaultsAndAllowlist(t *testing.T) {
 	v, un := LibFromConf(confFixture, "/mnt/tank2/dr", "/boot/config/guardian")
 	want := map[string]string{"POOL": "tank2", "FREQ_DS": "appdata projects", "NIGHT_DS": "", "SERVICE_IP": "198.18.0.10",
@@ -36,6 +40,7 @@ func TestLibFromConfDefaultsAndAllowlist(t *testing.T) {
 	}
 }
 
+// The state folder is always OUT/state, even when dr.conf names another one.
 func TestLibFromConfStateNotFromFile(t *testing.T) {
 	v, _ := LibFromConf("POOL=p\nOUT=/mnt/p/x\nSTATE=/etc\n", "/s", "/h")
 	if v["STATE"] != "/mnt/p/x/state" {

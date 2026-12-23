@@ -3,6 +3,7 @@ Title="Disaster Recovery"
 Tag="life-ring"
 Markdown="false"
 ---
+<?/* Only the frame: guardian.js draws the page named in data-view into the div below. */?>
 <link type="text/css" rel="stylesheet" href="<?autov('/plugins/guardian/css/guardian.css')?>">
 <div id="ug-dr" class="ug" data-view="dr"><p class="ug-muted">Loading…</p></div>
 <script src="<?autov('/plugins/guardian/js/guardian.js')?>"></script>

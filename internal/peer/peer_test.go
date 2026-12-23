@@ -1,3 +1,7 @@
+// peer_test.go: tests pairing strings, the parser for peer requests, the edits of authorized_keys and pinned host
+// keys.
+// Works on made-up keys and temp files; no ssh runs.
+
 package peer
 
 import (
@@ -10,6 +14,7 @@ import (
 	"time"
 )
 
+// blob is a well-formed ssh-ed25519 public key made from seed.
 func blob(seed byte) string {
 	b := make([]byte, 0, 51)
 	b = binary.BigEndian.AppendUint32(b, 11)
@@ -21,6 +26,9 @@ func blob(seed byte) string {
 	return base64.StdEncoding.EncodeToString(b)
 }
 
+// --- Pairing strings and peer requests ---
+
+// A good string survives a round trip; bad names, addresses, keys and extra words are refused.
 func TestParsePairing(t *testing.T) {
 	good := strings.Join([]string{PairPrefix, "srv-b", "192.0.2.2,198.51.100.2", blob(1), blob(2)}, " ")
 	pr, err := ParsePairing("  " + good + "\n")
@@ -46,6 +54,7 @@ func TestParsePairing(t *testing.T) {
 	}
 }
 
+// Only the listed requests are accepted, with single spaces and nothing after them.
 func TestParseCommandStrict(t *testing.T) {
 	for orig, want := range map[string]Request{
 		"v1 status":                            {Verb: "status"},
@@ -68,8 +77,12 @@ func TestParseCommandStrict(t *testing.T) {
 	}
 }
 
+// --- authorized_keys ---
+
+// standbyLine is the DR key replication logs in with; Guardian must never touch it.
 const standbyLine = `from="10.0.0.2,192.0.2.16" ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAINyzzzUHZbjwTeJyAZ/M8/B48d6O8AShE/ESh5rx4PYn root@b`
 
+// fixture makes a flash and a live authorized_keys with the same content.
 func fixture(t *testing.T, content string) (string, string) {
 	d := t.TempDir()
 	a, b := filepath.Join(d, "flash_authorized_keys"), filepath.Join(d, "live_authorized_keys")
@@ -78,6 +91,7 @@ func fixture(t *testing.T, content string) (string, string) {
 	return a, b
 }
 
+// otherLines returns the lines Guardian does not manage.
 func otherLines(t *testing.T, path string) []string {
 	b, _ := os.ReadFile(path)
 	var out []string
@@ -89,6 +103,8 @@ func otherLines(t *testing.T, path string) []string {
 	return out
 }
 
+// Pair, pair again, pair a second server, unpair both: every other line stays as it was and the file ends up as it
+// began.
 func TestAuthorizedKeysKeepsDRTrustByteIdentical(t *testing.T) {
 	orig := "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIGhvbWU= admin@pc\r\n" + standbyLine + "\n# comment\n"
 	a, b := fixture(t, orig)
@@ -129,6 +145,7 @@ func TestAuthorizedKeysKeepsDRTrustByteIdentical(t *testing.T) {
 	}
 }
 
+// Refused: copies that differ, a link instead of a file, a text with two lines, a line that is not a peer line.
 func TestAuthorizedKeysRefusesDriftSymlinksAndInjection(t *testing.T) {
 	a, b := fixture(t, standbyLine+"\n")
 	os.WriteFile(b, []byte(standbyLine+"\nssh-ed25519 AAAA extra@x\n"), 0o600)
@@ -153,6 +170,8 @@ func TestAuthorizedKeysRefusesDriftSymlinksAndInjection(t *testing.T) {
 	}
 }
 
+// --- Key limits, pinned host keys, backup copies ---
+
 func TestAuthorizedLineRestrictsTheKey(t *testing.T) {
 	l := AuthorizedLine(Pairing{Name: "b", Addresses: []string{"192.0.2.2", "10.0.0.2"}, Key: blob(1), HostKey: blob(2)})
 	for _, want := range []string{`restrict,`, `from="192.0.2.2,10.0.0.2"`, `command="/usr/local/sbin/guardian peer-api b"`, ManagedMark + "b"} {
@@ -162,6 +181,7 @@ func TestAuthorizedLineRestrictsTheKey(t *testing.T) {
 	}
 }
 
+// Pairing again replaces the pinned key; unpairing removes it.
 func TestKnownHostsPinning(t *testing.T) {
 	p := Paths{Dir: t.TempDir()}
 	pr := Pairing{Name: "b", HostKey: blob(2)}
@@ -205,6 +225,7 @@ func TestPairingAcceptsIPAddressesOnly(t *testing.T) {
 	}
 }
 
+// A key of the admin with a similar comment is left alone when pairing and unpairing.
 func TestLookalikeLineIsNotOurs(t *testing.T) {
 	mine := AuthorizedLine(Pairing{Name: "c", Addresses: []string{"192.0.2.3"}, Key: blob(7), HostKey: blob(8)})
 	if !isManagedFor(mine, "c") {

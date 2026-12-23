@@ -1,3 +1,7 @@
+// Turns Redfish answers into status items. Three passes, from frequent to rare: CollectSensors, then CollectStorage and
+// CollectEvents, then CollectInventory. The poller decides when each one runs and keeps the last complete result.
+// The BMC's answers are untrusted: names and texts are passed on as plain data and escaped by the pages.
+
 package redfish
 
 import (
@@ -19,6 +23,7 @@ type Paths struct {
 }
 
 // Discover walks the service root collections once.
+// It takes the first member of each list; an empty list or a failed read is an error.
 func Discover(ctx context.Context, c *Client) (Paths, error) {
 	var p Paths
 	first := func(coll string) (string, error) {
@@ -44,6 +49,7 @@ func Discover(ctx context.Context, c *Client) (Paths, error) {
 	return p, nil
 }
 
+// healthState maps the vendor's health word. A missing or unknown word is Unknown, never OK.
 func healthState(s Status) model.State {
 	h := s.Health
 	if h == "" {
@@ -60,16 +66,20 @@ func healthState(s Status) model.State {
 	return model.Unknown
 }
 
+// absent: an empty slot or bay, not a fault by itself.
 func absent(s Status) bool { return strings.EqualFold(s.State, "Absent") }
 
 func f64(v float64) *float64 { return &v }
 
+// optF copies an optional number; nil means the BMC did not report it.
 func optF(v *float64) *float64 {
 	if v == nil {
 		return nil
 	}
 	return f64(*v)
 }
+
+// --- Frequent pass: system, fans, temperatures, power ---------------------------------------------------------
 
 // SystemInfo is the result of the sensor pass's system read.
 type SystemInfo struct {
@@ -78,10 +88,12 @@ type SystemInfo struct {
 }
 
 // CollectSensors reads system health, thermal and power (the frequent pass).
+// All three reads must work: on an error the poller drops the partial list and keeps the previous one.
 func CollectSensors(ctx context.Context, c *Client, p Paths, src string, now time.Time) (SystemInfo, []model.Item, error) {
 	var info SystemInfo
 	var items []model.Item
 
+	// system summary
 	var sys struct {
 		Model         string `json:"Model"`
 		PowerState    string `json:"PowerState"`
@@ -105,12 +117,15 @@ func CollectSensors(ctx context.Context, c *Client, p Paths, src string, now tim
 	if sys.PowerState != "" {
 		info.PowerOn = &on
 	}
+	// "Overall health" uses the roll-up first (the fields are swapped on purpose): Health can say OK while a part of
+	// the server is critical. Proven: client_test.go TestCollectSensorsIDRAC8Shapes
 	items = append(items,
 		model.Item{Kind: "system", Name: "Overall health", State: healthState(Status{Health: sys.Status.HealthRollup, HealthRollup: sys.Status.Health}), Text: "Power " + sys.PowerState, Observed: now, Source: src},
 		model.Item{Kind: "memory", Name: "Memory", State: healthState(sys.MemorySummary.Status), Text: fmt.Sprintf("%.0f GiB", sys.MemorySummary.TotalSystemMemoryGiB), Observed: now, Source: src},
 		model.Item{Kind: "cpu", Name: "Processors", State: healthState(sys.ProcessorSummary.Status), Text: fmt.Sprintf("%d x %s", sys.ProcessorSummary.Count, strings.TrimSpace(sys.ProcessorSummary.Model)), Observed: now, Source: src},
 	)
 
+	// fans and temperatures
 	var th struct {
 		Fans []struct {
 			Name                      string   `json:"Name"`
@@ -156,6 +171,7 @@ func CollectSensors(ctx context.Context, c *Client, p Paths, src string, now tim
 			CritHigh: optF(t.UpperThresholdCritical), WarnHigh: optF(t.UpperThresholdNonCritical), CritLow: optF(t.LowerThresholdCritical), Observed: now, Source: src})
 	}
 
+	// power draw and power supplies
 	var pw struct {
 		PowerControl []struct {
 			Name               string   `json:"Name"`
@@ -179,6 +195,7 @@ func CollectSensors(ctx context.Context, c *Client, p Paths, src string, now tim
 	if err := c.Get(ctx, p.Chassis+"/Power", &pw); err != nil {
 		return info, items, err
 	}
+	// the first entry with a reading is taken as the draw of the whole server
 	for _, pc := range pw.PowerControl {
 		if pc.PowerConsumedWatts != nil {
 			items = append(items, model.Item{Kind: "power", Name: "Power draw", State: model.OK, Value: optF(pc.PowerConsumedWatts), Unit: "W", Observed: now, Source: src})
@@ -186,6 +203,7 @@ func CollectSensors(ctx context.Context, c *Client, p Paths, src string, now tim
 		}
 	}
 	for _, ps := range pw.PowerSupplies {
+		// unlike an empty fan slot, a missing power supply is worth a warning: there is no spare
 		if absent(ps.Status) {
 			items = append(items, model.Item{Kind: "psu", Name: ps.Name, State: model.Warning, Text: "Absent", Observed: now, Source: src})
 			continue
@@ -202,9 +220,13 @@ func CollectSensors(ctx context.Context, c *Client, p Paths, src string, now tim
 	return info, items, nil
 }
 
+// --- Slower pass: storage and event log -----------------------------------------------------------------------
+
 // maxMembers caps how many linked items one pass follows, so a broken or hostile BMC cannot keep it busy for ever.
+// Proven for storage controllers and firmware: client_test.go TestEndlessListsAndFailedFirmwareAreNotSilent
 const maxMembers = 256
 
+// capped refuses a list that is too long. It never cuts one short: a shortened list would look complete.
 func capped(l []Link, what string) ([]Link, error) {
 	if len(l) > maxMembers {
 		return nil, fmt.Errorf("redfish: %d %s listed, more than %d", len(l), what, maxMembers)
@@ -219,6 +241,7 @@ func notFound(err error) bool {
 }
 
 // CollectStorage reads storage controllers and their drives (the slower pass).
+// One failed read fails the whole pass, so the poller keeps the last complete list instead of a list with holes.
 func CollectStorage(ctx context.Context, c *Client, p Paths, src string, now time.Time) ([]model.Item, error) {
 	var col Collection
 	if err := c.Get(ctx, p.System+"/Storage", &col); err != nil {
@@ -261,6 +284,7 @@ func CollectStorage(ctx context.Context, c *Client, p Paths, src string, now tim
 			}
 			s := healthState(dr.Status)
 			txt := strings.TrimSpace(dr.Model)
+			// a drive can still report OK while it predicts its own failure
 			if dr.FailurePredicted {
 				s = model.Worst(s, model.Warning)
 				txt += " (failure predicted)"
@@ -272,11 +296,13 @@ func CollectStorage(ctx context.Context, c *Client, p Paths, src string, now tim
 }
 
 // CollectEvents reads the newest hardware event-log entries (SEL), newest first, at most max.
+// The int is the number of entries in the answer, before the cut to max.
 func CollectEvents(ctx context.Context, c *Client, p Paths, src string, max int) ([]model.Event, int, error) {
 	var ls Collection
 	if err := c.Get(ctx, p.Manager+"/LogServices", &ls); err != nil {
 		return nil, 0, err
 	}
+	// prefer the hardware log ("sel"); without one, use the first log the BMC offers
 	var selPath string
 	for _, m := range ls.Members {
 		if strings.HasSuffix(strings.ToLower(m.ID), "/sel") {
@@ -302,6 +328,7 @@ func CollectEvents(ctx context.Context, c *Client, p Paths, src string, max int)
 	}
 	var out []model.Event
 	for _, e := range ent.Members {
+		// an unreadable time stays empty (the pages show a dash); the entry itself is kept
 		t, _ := time.Parse(time.RFC3339, e.Created)
 		sev := strings.ToLower(e.Severity)
 		if sev == "" {
@@ -317,7 +344,11 @@ func CollectEvents(ctx context.Context, c *Client, p Paths, src string, max int)
 	return out, total, nil
 }
 
+// --- Daily pass: firmware and BIOS ----------------------------------------------------------------------------
+
 // CollectInventory reads firmware versions and selected BIOS attributes (the daily pass).
+// A failed firmware list or running out of time fails the pass, so the previous inventory stays.
+// Proven: inventory_test.go TestInventoryFailsInsteadOfReturningEmpty and TestInventoryTimeoutIsAFailure
 func CollectInventory(ctx context.Context, c *Client, p Paths, src string, now time.Time, biosKeys []string) ([]model.Item, error) {
 	var items []model.Item
 	var col Collection
@@ -359,6 +390,7 @@ func CollectInventory(ctx context.Context, c *Client, p Paths, src string, now t
 			items = append(items, model.Item{Kind: "firmware", Name: "Firmware list", State: model.Unknown, Text: fmt.Sprintf("%d entries could not be read", failed), Observed: now, Source: src})
 		}
 	}
+	// BIOS settings are optional: when they cannot be read they are left out, and the pass still counts as done
 	if len(biosKeys) > 0 {
 		var bios struct {
 			Attributes map[string]any `json:"Attributes"`

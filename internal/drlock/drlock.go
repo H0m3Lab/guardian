@@ -1,3 +1,8 @@
+// drlock.go: the lock file, who may take, renew and release it, and taking it on both servers together.
+// Used by the daemon, the DR runner, the scheduled jobs (only to look) and peer-api, all in cmd/guardian. Reads and
+// writes the lease file and its .flock file in /var/run/guardian; reads /proc. Untrusted: the lock id and action in a
+// peer's request.
+
 // Package drlock is the DR action lock one server holds for itself or for its pair member (M3a).
 //
 // One lease file per server (tmpfs, so a reboot clears it). Every change happens under an flock on a sidecar file, so
@@ -6,7 +11,8 @@
 // forced-command caller name).
 //
 // When is a lease free?
-//   - this server's own lease with a runner attached: held exactly as long as that process (pid + start time) lives;
+//   - this server's own lease with a runner attached: held exactly as long as the runner or the DR script itself lives
+//     (pid + start time);
 //   - this server's own lease before the runner starts: held until it expires (short);
 //   - a lease held by the pair member: held until it expires, then STALE (the member may still be running), never
 //     free: taking it needs an explicit override (typed by the admin).
@@ -25,11 +31,16 @@ import (
 	"time"
 )
 
+// --- Names and limits ---
+
 // Actions that may hold the lock. Fixed list: peer verbs naming anything else are refused.
+// Proven: drlock_test.go TestValidation.
 var Actions = map[string]bool{
 	"drill": true, "promote-dry-run": true, "promote": true, "demote": true,
 }
 
+// idRE: lock ids travel in a peer command, so no spaces, slashes or shell characters. Proven: drlock_test.go
+// TestValidation.
 var idRE = regexp.MustCompile(`^[a-z0-9][a-z0-9-]{0,39}$`)
 
 // holderRE: a server name, the same rule as the settings (config.ValidID).
@@ -38,9 +49,13 @@ var holderRE = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$`)
 // ValidID reports whether id is a well-formed action id.
 func ValidID(id string) bool { return idRE.MatchString(id) }
 
-// MaxLease caps every lease, so a holder that vanishes frees the lock within this time.
+// MaxLease is the longest lease one call may ask for. When a holder vanishes, its lease ends within this time: this
+// server's own lease (no runner attached) is then free, the pair member's is stale. A lease with a runner attached is
+// held for as long as the runner or its script lives, whatever its end time. Proven: drlock_test.go
+// TestValidation (the cap), TestExpiry, TestPeerLeaseGoesStaleNotFree.
 const MaxLease = 10 * time.Minute
 
+// Lease is the content of the lock file.
 type Lease struct {
 	ID       string    `json:"id"`
 	Action   string    `json:"action"`
@@ -49,11 +64,14 @@ type Lease struct {
 	Expires  time.Time `json:"expires"`
 	Pid      int       `json:"pid,omitempty"`       // runner process (this server's own leases only)
 	PidStart uint64    `json:"pid_start,omitempty"` // its start time from /proc/<pid>/stat, so a reused pid never counts
-	// The DR script's own process group (team review 2026-12-09): the lease stays held while the runner OR any
-	// process of the script's group lives, so a killed runner never frees the lock under a running promote/demote.
+	// The DR script itself (leader of its own process group): the lease stays held while the runner OR this process
+	// lives, so a killed runner never frees the lock under a running promote/demote. Proven: drlock_test.go
+	// TestScriptGroupHoldsAfterRunnerDies.
 	Pgid      int    `json:"pgid,omitempty"`
 	PgidStart uint64 `json:"pgid_start,omitempty"`
 }
+
+// --- Is the lock held, stale or free? ---
 
 // State of the stored lease as seen now: "" (free), "held" or "stale".
 func (s Store) state(l *Lease) string {
@@ -77,12 +95,15 @@ func (s Store) state(l *Lease) string {
 	return ""
 }
 
+// alive asks /proc, or the replacement a test gives.
 func (s Store) alive(pid int, start uint64) bool {
 	if s.Alive != nil {
 		return s.Alive(pid, start)
 	}
 	return ProcAlive(pid, start)
 }
+
+// --- Processes: is this very process still running? ---
 
 // GroupAlive is used to wait briefly for the script's helpers (tee) to finish writing; it never holds the lock.
 // It reports whether any process of process group pgid runs that started no earlier than start (the group
@@ -120,6 +141,7 @@ func GroupAlive(pgid int, start uint64) bool {
 }
 
 // ProcAlive reports whether pid runs and started at start (field 22 of /proc/<pid>/stat).
+// The start time stops a new process that got the same pid from counting. Proven: drlock_test.go TestProcStartSelf.
 func ProcAlive(pid int, start uint64) bool {
 	st, ok := ProcStart(pid)
 	return ok && st == start
@@ -143,6 +165,8 @@ func ProcStart(pid int) (uint64, bool) {
 	return v, err == nil
 }
 
+// --- Refusals ---
+
 // ErrHeld is returned when someone else holds an unexpired lease.
 type ErrHeld struct{ Lease Lease }
 
@@ -151,6 +175,7 @@ func (e ErrHeld) Error() string {
 		e.Lease.Expires.Format(time.RFC3339))
 }
 
+// ErrNotHolder: the caller does not hold this lease, so it may not renew, release or attach to it.
 var ErrNotHolder = errors.New("not the holder of this DR lock")
 
 // ErrStale is returned when the pair member's lease expired: it may still be running. Taking over needs override.
@@ -161,6 +186,9 @@ func (e ErrStale) Error() string {
 		e.Lease.Holder, e.Lease.Action, e.Lease.ID, e.Lease.Expires.Format(time.RFC3339), e.Lease.Holder)
 }
 
+// --- The lock file ---
+
+// Store is one server's lock file.
 type Store struct {
 	Path  string                        // e.g. /var/run/guardian/dr.lock
 	Self  string                        // this server's name
@@ -175,6 +203,8 @@ func (s Store) now() time.Time {
 	return time.Now()
 }
 
+// checkArgs refuses a malformed id, holder or lease length before the file is touched. Proven: drlock_test.go
+// TestValidation, TestHolderAcceptsServerNames.
 func checkArgs(id, holder string, lease time.Duration) error {
 	if !ValidID(id) {
 		return errors.New("bad lock id")
@@ -189,6 +219,8 @@ func checkArgs(id, holder string, lease time.Duration) error {
 }
 
 // with runs f under an exclusive flock and writes back what f returns (nil = remove the lease file).
+// Reading, deciding and writing are one step under the flock, so two callers never both win. Proven (goroutines, not
+// separate processes): drlock_test.go TestConcurrentAcquireOneWins. When f returns an error, nothing is written.
 func (s Store) with(f func(cur *Lease) (*Lease, error)) error {
 	if err := os.MkdirAll(filepath.Dir(s.Path), 0o700); err != nil {
 		return err
@@ -216,6 +248,7 @@ func (s Store) with(f func(cur *Lease) (*Lease, error)) error {
 		}
 		return nil
 	}
+	// Temp file + rename: a reader never sees half a lease.
 	b, _ := json.Marshal(next)
 	tmp := s.Path + ".tmp"
 	if err := os.WriteFile(tmp, b, 0o600); err != nil {
@@ -225,6 +258,7 @@ func (s Store) with(f func(cur *Lease) (*Lease, error)) error {
 }
 
 // read returns the stored lease (expired or not), nil when none. A damaged file counts as no lease.
+// Proven (damaged = free): drlock_test.go TestDamagedFileIsFree.
 func (s Store) read() (*Lease, error) {
 	b, err := os.ReadFile(s.Path)
 	if os.IsNotExist(err) {
@@ -240,8 +274,12 @@ func (s Store) read() (*Lease, error) {
 	return &l, nil
 }
 
+// --- Take, renew, attach, release ---
+
 // Acquire takes the lock for holder. Taking it again with the same id and holder just extends it. override may take
 // over a lease held by someone else (stale, or the pair member's during an emergency), never a live local runner.
+// Proven: drlock_test.go TestAcquireRenewRelease, TestPeerLeaseGoesStaleNotFree, TestLocalRunnerHoldsWhileAlive.
+// Overriding the pair member's lease before it expired: (untested).
 func (s Store) Acquire(id, action, holder string, lease time.Duration, override bool) (Lease, error) {
 	if err := checkArgs(id, holder, lease); err != nil {
 		return Lease{}, err
@@ -254,6 +292,8 @@ func (s Store) Acquire(id, action, holder string, lease time.Duration, override 
 		now := s.now()
 		mine := cur != nil && cur.ID == id && cur.Holder == holder
 		if cur != nil && !mine {
+			// A held lease yields only to override, and only when it is the pair member's; a stale one also needs
+			// override.
 			switch st := s.state(cur); {
 			case st == "held" && (cur.Pid != 0 || cur.Holder == s.Self || !override):
 				return nil, ErrHeld{*cur}
@@ -262,6 +302,7 @@ func (s Store) Acquire(id, action, holder string, lease time.Duration, override 
 			}
 		}
 		out = Lease{ID: id, Action: action, Holder: holder, Acquired: now, Expires: now.Add(lease)}
+		// The holder asks again: keep the start time and the attached processes.
 		if mine {
 			out.Acquired, out.Pid, out.PidStart, out.Pgid, out.PgidStart = cur.Acquired, cur.Pid, cur.PidStart, cur.Pgid, cur.PgidStart
 		}
@@ -271,6 +312,7 @@ func (s Store) Acquire(id, action, holder string, lease time.Duration, override 
 }
 
 // Renew extends holder's lease. It also works on the holder's own expired lease as long as nobody took it since.
+// Proven: drlock_test.go TestAcquireRenewRelease, TestExpiry.
 func (s Store) Renew(id, holder string, lease time.Duration) (Lease, error) {
 	if err := checkArgs(id, holder, lease); err != nil {
 		return Lease{}, err
@@ -312,6 +354,7 @@ func (s Store) AttachGroup(id, holder string, pgid int, start uint64) error {
 }
 
 // Release frees holder's lease. Releasing a lease that is already gone is fine.
+// Only the holder can release it. Proven: drlock_test.go TestAcquireRenewRelease.
 func (s Store) Release(id, holder string) error {
 	if !ValidID(id) || !holderRE.MatchString(holder) {
 		return errors.New("bad lock id or holder")
@@ -341,6 +384,8 @@ func (s Store) Current() (*Lease, string, error) {
 	return out, st, err
 }
 
+// --- Both servers: all or nothing ---
+
 // Member is one place a lease has to be taken (this server, or a pair member over the peer link).
 type Member interface {
 	Name() string
@@ -350,6 +395,10 @@ type Member interface {
 
 // AcquireAll takes the lease on every member in name order, all-or-nothing: on the first refusal, everything already
 // taken is released again and the refusal is returned.
+// The fixed order makes two servers that start at the same time compete for the same first lock, so they never hold
+// one each. Proven (order and release): drlock_test.go TestAcquireAllOrderAndRollback.
+// The member that failed is not released: if it did take the lease and only its answer got lost, that lease runs out:
+// free on its own server, stale when it was taken for the pair member.
 func AcquireAll(members []Member, id, action string, lease time.Duration) error {
 	sorted := append([]Member(nil), members...)
 	for i := 1; i < len(sorted); i++ {

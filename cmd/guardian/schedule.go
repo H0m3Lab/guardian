@@ -3,6 +3,10 @@ package main
 // DR schedule takeover (M3b, Phase B): switch the existing DR cron file to lines that run through `guardian run`,
 // switch it back, pause/resume.
 
+// Called by the DR page and by the plugin's remove script. Writes the DR cron file and its rollback copy on the flash and
+// runs Unraid's update_cron. Untrusted input: the page's request, and the cron file itself, because its lines run as
+// root: only known lines are taken over.
+
 import (
 	"context"
 	"crypto/sha256"
@@ -30,9 +34,13 @@ var (
 	cronRootFile  = "/etc/cron.d/root"
 )
 
+// --- Files: rollback copy and safe writes ---
+
+// scheduleCopy is the path of the rollback copy.
 func scheduleCopy(pluginDir string) string { return filepath.Join(pluginDir, scheduleCopyName) }
 
 // writeDurable: temp file in the same folder (never named *.cron), fsync, rename, fsync the folder.
+// Stops a power cut from leaving half a schedule on the flash: the old file stays until the new one is complete. (untested)
 func writeDurable(path string, data []byte) error {
 	tmp := path + ".tmp"
 	f, err := os.OpenFile(tmp, os.O_CREATE|os.O_TRUNC|os.O_WRONLY, 0o600)
@@ -61,8 +69,12 @@ func writeDurable(path string, data []byte) error {
 	return nil
 }
 
+// sum is the SHA-256 as hex, to notice a rollback copy that was changed.
 func sum(b []byte) string { h := sha256.Sum256(b); return hex.EncodeToString(h[:]) }
 
+// --- The live crontab ---
+
+// updateCron makes Unraid rebuild the live crontab from the *.cron files.
 func updateCron() error {
 	// through bash: Unraid's update_cron starts with "#/bin/bash" (no "!"), so it cannot be exec'd directly
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
@@ -94,6 +106,7 @@ func cronCounts(scriptsDir string) (managed, old map[string]int, err error) {
 }
 
 // verifyLive: every job of the file is in the live crontab exactly once, in the expected shape.
+// Stops a job from running twice (both kinds of line) or not at all after a switch. (untested)
 func verifyLive(lines []sched.Line, scriptsDir string, wantManaged bool) error {
 	managed, old, err := cronCounts(scriptsDir)
 	if err != nil {
@@ -109,6 +122,9 @@ func verifyLive(lines []sched.Line, scriptsDir string, wantManaged bool) error {
 	return nil
 }
 
+// --- What the DR page shows ---
+
+// schedState is the schedule part of the DR page.
 type schedState struct {
 	File      string   `json:"file"`
 	State     string   `json:"state"` // cron | guardian | missing | unknown-lines
@@ -122,6 +138,7 @@ type schedState struct {
 	Jobs      []any    `json:"jobs"`
 }
 
+// scheduleState only reads. A schedule with lines Guardian does not know is shown as it is and gets no preview.
 func scheduleState(cfg *config.Config, pluginDir, cfgPath string) schedState {
 	s := schedState{File: cfg.DR.CronFile, State: "missing", Jobs: []any{}}
 	if fi, err := os.Stat(pausedFlag(cfgPath)); err == nil {
@@ -194,9 +211,13 @@ func lastJobRuns(cfg *config.Config) map[string]map[string]any {
 	return out
 }
 
+// --- Switch on, switch off, pause ---
+
 var errLockHeld = errors.New("a DR action is running: switch the schedule when it has finished")
 
 // scheduleOn rewrites the DR cron file to run through Guardian (one schedule, verified live), with a rollback copy.
+// Order: refuse what is not understood, save the copy, write, update cron, check the live result. Whatever fails after
+// the write puts the original back.
 func scheduleOn(cfg *config.Config, pluginDir string) error {
 	if cfg.DR.CronFile == "" || cfg.DR.ScriptsDir == "" {
 		return errors.New("the DR schedule file and scripts folder are not set")
@@ -211,6 +232,7 @@ func scheduleOn(cfg *config.Config, pluginDir string) error {
 	if sched.IsManaged(string(orig)) {
 		return errors.New("Guardian already runs the DR schedule here")
 	}
+	// Stops the takeover of a file with any other line in it. Proven: sched_test.go TestParseOriginalRefusesUnknown.
 	lines, comments, unknown := sched.ParseOriginal(string(orig), cfg.DR.ScriptsDir)
 	if len(unknown) > 0 || len(lines) == 0 {
 		return fmt.Errorf("the schedule has lines Guardian does not know, nothing changed: %s", clipStr(strings.Join(unknown, " | "), 300))
@@ -240,6 +262,8 @@ func scheduleOn(cfg *config.Config, pluginDir string) error {
 	return nil
 }
 
+// restoreAfter puts the original back after a failed switch. It always returns an error: the cause, and whether the
+// original is running again.
 func restoreAfter(cfg *config.Config, orig []byte, lines []sched.Line, cause error) error {
 	if err := writeDurable(cfg.DR.CronFile, orig); err != nil {
 		return fmt.Errorf("%v; RESTORING THE ORIGINAL SCHEDULE FAILED: %v (copy in %s)", cause, err, scheduleCopyName)
@@ -252,6 +276,8 @@ func restoreAfter(cfg *config.Config, orig []byte, lines []sched.Line, cause err
 }
 
 // scheduleOff writes the rollback copy back (checked against its sha256) and verifies the live crontab.
+// ignoreLock is for plugin removal only: it goes on during a DR action and without the checksum file, because leaving
+// lines behind that call a removed plugin is worse.
 func scheduleOff(cfg *config.Config, pluginDir string, ignoreLock bool) error {
 	if cfg.DR.CronFile == "" || cfg.DR.ScriptsDir == "" {
 		return errors.New("the DR schedule file and scripts folder are not set")
@@ -270,6 +296,7 @@ func scheduleOff(cfg *config.Config, pluginDir string, ignoreLock bool) error {
 	if err != nil {
 		return fmt.Errorf("no rollback copy (%s): %v", scheduleCopyName, err)
 	}
+	// Stops a changed copy from becoming root's schedule. The parse check below is the second guard. (untested)
 	want, werr := os.ReadFile(cp + ".sha256")
 	if werr == nil && strings.TrimSpace(string(want)) != sum(orig) {
 		return errors.New("the rollback copy changed since it was saved: restore it by hand (see the runbook)")
@@ -290,6 +317,7 @@ func scheduleOff(cfg *config.Config, pluginDir string, ignoreLock bool) error {
 	return verifyLive(lines, cfg.DR.ScriptsDir, false)
 }
 
+// schedulePause sets or removes the flag that schedRun looks at. The cron lines stay as they are.
 func schedulePause(cfgPath string, on bool) error {
 	if !on {
 		if err := os.Remove(pausedFlag(cfgPath)); err != nil && !os.IsNotExist(err) {
@@ -300,7 +328,11 @@ func schedulePause(cfgPath string, on bool) error {
 	return writeDurable(pausedFlag(cfgPath), []byte(time.Now().UTC().Format(time.RFC3339)+"\n"))
 }
 
+// --- Entry points: the page and the remove script ---
+
 // schedulePost handles schedule-on/off/pause/resume from the page; all but resume need the typed server name.
+// Stops a misclick, and a click on the wrong server's page: the typed name must match. A body that is not JSON leaves
+// the name empty, so it is refused too. (untested)
 func (d *daemon) schedulePost(action string, body []byte) (any, error) {
 	var in struct {
 		Confirm string `json:"confirm"`
@@ -328,6 +360,7 @@ func (d *daemon) schedulePost(action string, body []byte) (any, error) {
 	return map[string]any{"ok": true, "schedule": scheduleState(cfg, d.pluginDir, d.cfgPath)}, nil
 }
 
+// errOK is the result for the log.
 func errOK(err error) string {
 	if err == nil {
 		return "ok"
@@ -337,6 +370,7 @@ func errOK(err error) string {
 
 // scheduleRestoreCLI: `guardian schedule-restore` — used by the plugin remove script (never leave a schedule that
 // depends on a removed plugin; the cron line would fall back anyway). Exit 0 when nothing to do or restored.
+// Settings that cannot be read also give 0: the schedule file is not known then, so there is nothing it can do.
 func scheduleRestoreCLI(cfgPath string) int {
 	cfg, err := config.Load(cfgPath)
 	if err != nil || cfg.DR.CronFile == "" {

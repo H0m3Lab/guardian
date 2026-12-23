@@ -1,3 +1,8 @@
+// versions.go: saved versions of the settings, the first settings of a fresh install, and safe file writing.
+// Used by the daemon and the settings page (cmd/guardian). Writes config.json and its versions on the flash, and
+// optional files on the array. Untrusted: version ids from the page, and shared folders on the array that other users
+// can write to.
+
 package config
 
 import (
@@ -16,12 +21,15 @@ import (
 	"time"
 )
 
+// --- Versions: one copy per change ---
+
 // Versions keeps copies of config.json on the flash: one per change (only when the content changes), the newest N
 // kept, optionally copied to a folder on the array. This is app state, backed up; telemetry never goes here.
 type Versions struct {
 	Dir string // e.g. /boot/config/plugins/guardian/versions
 }
 
+// Version is one saved copy; the hash tells whether two copies have the same content.
 type Version struct {
 	ID     string    `json:"id"` // file name without .json
 	At     time.Time `json:"at"`
@@ -42,6 +50,7 @@ func hashOf(b []byte) string { s := sha256.Sum256(b); return hex.EncodeToString(
 
 // Save stores b as a new version unless the newest version has the same content. Returns the version id ("" if
 // unchanged). copyTo (optional) gets the same file.
+// Proven (no write without a change, only the newest kept): config_test.go TestVersionsKeepNOnlyOnChangeAndFallback.
 func (v Versions) Save(b []byte, reason string, now time.Time, keep int, copyTo string) (string, error) {
 	if !reasonRe.MatchString(reason) {
 		return "", errors.New("invalid version reason")
@@ -101,6 +110,7 @@ func (v Versions) List() ([]Version, error) {
 }
 
 // Read returns one version's content (id validated, no path tricks).
+// Proven: config_test.go TestVersionsKeepNOnlyOnChangeAndFallback.
 func (v Versions) Read(id string) ([]byte, error) {
 	if !versionRe.MatchString(id) {
 		return nil, errors.New("invalid version id")
@@ -108,6 +118,7 @@ func (v Versions) Read(id string) ([]byte, error) {
 	return os.ReadFile(filepath.Join(v.Dir, id+".json"))
 }
 
+// prune deletes the oldest versions beyond keep.
 func (v Versions) prune(keep int) {
 	list, err := v.List()
 	if err != nil || keep <= 0 {
@@ -118,8 +129,11 @@ func (v Versions) prune(keep int) {
 	}
 }
 
+// --- Loading and saving config.json ---
+
 // LoadWithFallback loads path; if it is missing a valid config (corrupt or empty after a power cut on the FAT flash),
 // it falls back to the newest valid saved version and reports which one.
+// Proven: config_test.go TestVersionsKeepNOnlyOnChangeAndFallback.
 func LoadWithFallback(path string, v Versions) (*Config, string, error) {
 	c, err := Load(path)
 	if err == nil {
@@ -162,6 +176,9 @@ func FirstRun(path string, v Versions, now time.Time) (bool, error) {
 }
 
 // WriteConfig saves a validated config atomically to path, after storing a version of it.
+// Invalid settings change nothing. When config.json itself cannot be written, the old settings stay but the new
+// version remains in the list. Proven: config_test.go TestWriteConfigVersionsFirstAndRefusesInvalid,
+// TestFailedConfigWriteIsAnErrorNotACopyWarning (the error).
 func WriteConfig(path string, c *Config, v Versions, reason string, now time.Time) (string, error) {
 	if err := c.Validate(); err != nil {
 		return "", err
@@ -180,6 +197,9 @@ func WriteConfig(path string, c *Config, v Versions, reason string, now time.Tim
 	return id, verr // only ErrCopyFailed (the optional extra copy) can reach here
 }
 
+// --- Writing files ---
+
+// fileExists is also true for a link that leads nowhere.
 func fileExists(p string) bool { _, err := os.Lstat(p); return err == nil }
 
 // writeAtomic writes a temp file in the same directory, syncs it and renames it into place.
@@ -229,6 +249,8 @@ func copyOut(dir, name string, b []byte) error {
 }
 
 // NoSymlinks refuses a path if it or any existing parent is a symbolic link.
+// Parts that do not exist yet are fine. Proven (through WriteFileNoFollow): config_test.go
+// TestOutputPathsRefuseSymlinks.
 func NoSymlinks(p string) error {
 	for cur := p; cur != "/" && cur != "."; cur = filepath.Dir(cur) {
 		fi, err := os.Lstat(cur)
@@ -255,7 +277,7 @@ func WriteFileNoFollow(path string, b []byte, mode os.FileMode) error {
 
 // insideRoot opens the share or pool folder (/mnt/<name>) a path lies in. Everything done through it is held inside that
 // folder by the kernel, so somebody who swaps a folder for a link after the NoSymlinks check cannot lead root's write or
-// delete to another place. Proven: versions_test.go TestWriteStaysInsideShare.
+// delete to another place. Proven: config_test.go TestWriteStaysInsideShare.
 func insideRoot(path string) (*os.Root, string, error) {
 	base := filepath.Dir(path)
 	if parts := strings.SplitN(path, "/", 4); len(parts) == 4 && parts[1] == "mnt" {
@@ -273,6 +295,8 @@ func insideRoot(path string) (*os.Root, string, error) {
 	return r, rel, nil
 }
 
+// writeInside writes a new temp file with a random name and renames it into place, all inside the share. mkdir also
+// makes missing folders. Proven: config_test.go TestWriteStaysInsideShare.
 func writeInside(path string, b []byte, mode os.FileMode, mkdir bool) error {
 	r, rel, err := insideRoot(path)
 	if err != nil {
@@ -313,6 +337,7 @@ func writeInside(path string, b []byte, mode os.FileMode, mkdir bool) error {
 }
 
 // RemoveInside deletes one file, held inside its share like writeInside.
+// Proven: config_test.go TestWriteStaysInsideShare.
 func RemoveInside(path string) error {
 	r, rel, err := insideRoot(path)
 	if err != nil {
