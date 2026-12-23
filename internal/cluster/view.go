@@ -86,15 +86,14 @@ type View struct {
 
 // Self is this instance's own live data.
 type Self struct {
-	Name                   string
-	Version                string
-	Config                 PublicConfig
-	Targets                []model.TargetStatus // raw (no staleness applied)
-	StaleLimit             time.Duration
-	DR                     *drobs.Facts
-	AllowStandbyContainers []string
-	PairPeer               string              // DR partner of this server ("" on a server that only watches)
-	PeerAddresses          map[string][]string // paired servers: addresses confirmed at pairing
+	Name          string
+	Version       string
+	Config        PublicConfig
+	Targets       []model.TargetStatus // raw (no staleness applied)
+	StaleLimit    time.Duration
+	DR            *drobs.Facts
+	PairPeer      string              // DR partner of this server ("" on a server that only watches)
+	PeerAddresses map[string][]string // paired servers: addresses confirmed at pairing
 }
 
 // --- Building the view ---

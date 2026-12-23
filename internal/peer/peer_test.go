@@ -80,7 +80,7 @@ func TestParseCommandStrict(t *testing.T) {
 // --- authorized_keys ---
 
 // standbyLine is the DR key replication logs in with; Guardian must never touch it.
-const standbyLine = `from="10.0.0.2,192.0.2.16" ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAINyzzzUHZbjwTeJyAZ/M8/B48d6O8AShE/ESh5rx4PYn root@b`
+const standbyLine = `from="198.51.100.2,192.0.2.16" ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAINyzzzUHZbjwTeJyAZ/M8/B48d6O8AShE/ESh5rx4PYn root@b`
 
 // fixture makes a flash and a live authorized_keys with the same content.
 func fixture(t *testing.T, content string) (string, string) {
@@ -209,8 +209,8 @@ func TestAuthorizedKeysMadeWhenMissing(t *testing.T) {
 }
 
 func TestAuthorizedLineRestrictsTheKey(t *testing.T) {
-	l := AuthorizedLine(Pairing{Name: "b", Addresses: []string{"192.0.2.2", "10.0.0.2"}, Key: blob(1), HostKey: blob(2)})
-	for _, want := range []string{`restrict,`, `from="192.0.2.2,10.0.0.2"`, `command="/usr/local/sbin/guardian peer-api b"`, ManagedMark + "b"} {
+	l := AuthorizedLine(Pairing{Name: "b", Addresses: []string{"192.0.2.2", "198.51.100.2"}, Key: blob(1), HostKey: blob(2)})
+	for _, want := range []string{`restrict,`, `from="192.0.2.2,198.51.100.2"`, `command="/usr/local/sbin/guardian peer-api b"`, ManagedMark + "b"} {
 		if !strings.Contains(l, want) {
 			t.Errorf("line misses %s: %s", want, l)
 		}

@@ -6,6 +6,49 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+## [0.5.2] - 2026-12-23
+
+Works together with 0.5.1, so the two servers of a pair can be updated one after the other. **DR pair:** copy the new
+`dr-scripts/` to both servers right after each other (DR actions are refused while they differ) and repeat the dry runs.
+
+### Security
+- **Passwords in DR output:** a password without quotes was hidden only up to the first space, comma or semicolon; now the
+  rest of the line goes with it. A password at a point where a very long line was cut, a key block at the start of a long
+  job output, a `.env` value with a comment behind it, and a password with an `@` in an address could be shown. The known
+  passwords of your apps are now also hidden while the replication observer is off.
+- Raw output that a killed DR runner left in memory is removed within a minute, not only at the next start.
+- The Disaster Recovery page warns when users other than root could replace the DR scripts folder, because they can write in
+  a folder above it (normal on an Unraid pool). The [DR setup guide](docs/dr-setup.md) (section 5) has the cure.
+- Control characters in texts from a BMC or another server no longer reach the log.
+
+### Fixed (DR)
+- **A DR lock could stay behind on the other server** when the link broke at the wrong moment; only `OVERRIDE` or a reboot
+  cleared it. It is noted now, and the daemon gives it back as soon as the other server answers.
+- Image export: with a very long image name a new image kept the old file name and was never exported.
+  Images with a name over 55 characters are exported once more after the update; the old files are removed.
+- Drill: a test database that never got ready made the next app with the same service name fail too.
+  Only containers with the drill's own label are ever removed.
+- Daily check and Replication page: a standby web port that could not be read counted as fine.
+- Replication page: the age of a snapshot is measured with the primary's clock. When the two clocks differed, a fresh
+  copy could show as stale, or an old one as fresh.
+- Replication page: a setting in `dr.conf` that could not be read was silently replaced by its default; it is named now.
+- A power cut while the DR history was written no longer costs the next entry.
+
+### Fixed (hardware and daemon)
+- A disk list or ZFS pools that could not be read just disappeared; there is a warning now.
+- BIOS settings that could not be read were left out for a day without a word. The gap is shown, the last known values
+  stay, and the next try is after an hour.
+- A full disk no longer cuts the power history or the job history.
+- IPMI event logs are read every `events_s` seconds, as the setting says, and no longer at every poll.
+- A BMC password that ends in a space works.
+- `guardian status` and `guardian pairing` end with exit code 1 when the daemon answers with an error.
+- A request in the first moment after a start could fail. Three places where two tasks used the same data at once.
+- The ARP check said "someone else holds the address" also when nobody did.
+- "Skipped" in the schedule table showed `&amp;` and the like for special characters.
+
+### Changed
+- `scripts/package.sh` refuses a version with a dash (`1.0.0-rc1`): Unraid would keep it installed next to the next version.
+
 ## [0.5.1] - 2026-12-22
 
 **DR pair: update both servers together**, then copy the new `dr-scripts/` to both and repeat the dry runs.

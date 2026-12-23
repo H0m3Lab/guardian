@@ -81,6 +81,21 @@ case \$1 in list) [ -e $T/vms-off ] || cat $T/vms;; dumpxml) [ \"\${@: -1}\" = B
   mkdir -p /boot/config && touch /boot/config/docker.cfg && mkdir -p $O/flash && touch $O/flash/docker.cfg
   echo mark > "$T/ds/pool1_verify"; run standby-verify.sh
   grep -q "zfs destroy -r pool1/verify" "$C" && ok "drill removes its own leftover" || fail "own leftover kept"
+  # two apps whose database service has the same name; the first database never gets ready
+  cp "$T/hl/dr.conf" "$T/conf.keep"; echo 'APPS="app1 app2"' >> "$T/hl/dr.conf"; cp "$B/docker" "$T/docker.keep"
+  mkdir -p /mnt/pool1/projects/app1 /mnt/pool1/projects/app2 $O/images "$T/ctr"; touch /mnt/pool1/projects/app{1,2}/compose.yaml $O/images/manifest.tsv
+  echo mark > "$T/ds/pool1_verify"; rm -rf "$T/ds/pool1_appdata"
+  fake jq "case \"\$*\" in *to_entries*select*test*postgres*) echo db;; *'.image'*) echo postgres:16;; *volumes*) printf '/mnt/pool1/appdata/x\\t/data\\n';; esac"
+  fake docker "case \$1 in run) n=\$4; [ -e $T/ctr/\$n ] && { echo 'name already in use' >&2; exit 1; }; echo drill > $T/ctr/\$n; echo \"docker run \$n\" >> $C;;
+  ps) [[ \"\$*\" == *'label=guardian.drill=1'* ]] || exit 0; case \"\$*\" in *'name=^verify-db\$'*) cd $T/ctr; grep -sl drill verify-db;; esac;;
+  rm) rm -f $T/ctr/\${@: -1}; echo \"docker rm \${@: -1}\" >> $C;; exec) exit 1;; esac; exit 0"
+  run standby-verify.sh
+  [ "$(grep -c "docker run verify-db" "$C")" = 2 ] && [ "$(grep -c "db: Postgres did not become ready" <<< "$out")" = 2 ] && ! grep -q "would not start" <<< "$out" \
+    && ok "drill: a database that never got ready does not block the next app" || fail "same service name twice: $(grep 'db' <<< "$out")"
+  echo mine > "$T/ctr/verify-db"; echo mark > "$T/ds/pool1_verify"; run standby-verify.sh
+  ! grep -q "docker rm" "$C" && [ "$(cat "$T/ctr/verify-db")" = mine ] && grep -q "db: container would not start" <<< "$out" \
+    && ok "drill: a container of yours with that name is never removed" || fail "foreign container verify-db: $(grep 'docker r' "$C")"
+  mv "$T/docker.keep" "$B/docker"; mv "$T/conf.keep" "$T/hl/dr.conf"; rm -rf "$B/jq" /mnt/pool1/projects $O/images
   rm -rf /boot/config "$T/ds/pool1_verify"
 
   # the config export: VM names with spaces, a VM that cannot be read
@@ -96,6 +111,21 @@ case \$1 in list) [ -e $T/vms-off ] || cat $T/vms;; dumpxml) [ \"\${@: -1}\" = B
   rm -f $O/state/sync-ok; echo 'SERVICE="enable"' > "$T/flash/domain.cfg"; GUARDIAN_FLASH_DIR=$T/flash run sync-config.sh
   [ $rc != 0 ] && [ ! -e $O/state/sync-ok ] && ok "VM manager on but not answering: still a failure" || fail "dead libvirt overlooked"
   rm -f "$T/docker-on"; mv "$T/virsh.keep" "$B/virsh"; rm -f "$T/flash/domain.cfg"
+
+  # the image export: with a very long image name the id must still be in the file name, or a new image keeps the old file
+  cp "$T/hl/dr.conf" "$T/conf.keep"; echo 'APPS="app1"' >> "$T/hl/dr.conf"; mkdir -p /mnt/pool1/projects/app1; cp "$B/docker" "$T/docker.keep"; fake zstd cat
+  long=registry.example.org/$(printf 'a%.0s' $(seq 1 110)); printf '%s\n' "$long:1" "$long:2" short:1 > "$T/refs"
+  fake docker "case \"\$1 \$2\" in 'compose config') cat $T/refs;; 'image inspect') cat $T/image-id;; save*) echo \"\$2 \$(cat $T/image-id)\";; esac; exit 0"
+  files() { cut -f3 $O/images/manifest.tsv | sort | tr '\n' ' '; }
+  echo "sha256:$(printf '1%.0s' $(seq 1 64))" > "$T/image-id"; run sync-config.sh; a=$(files)
+  echo "sha256:$(printf '2%.0s' $(seq 1 64))" > "$T/image-id"; run sync-config.sh; b=$(files)
+  [ "$(wc -w <<< "$a")" = 3 ] && [ "$(tr ' ' '\n' <<< "$a$b" | sed '/^$/d' | sort -u | wc -l)" = 6 ] && ok "a new image with a very long name gets a new file" || fail "image files: $a/ $b"
+  [ -z "$(tr ' ' '\n' <<< "$b" | awk 'length > 128')" ] && [[ $b == *"short_1_$(printf '2%.0s' $(seq 1 64)).tar.zst"* ]] && ok "short image names keep the file name they had" || fail "image file names: $b"
+  mv "$T/docker.keep" "$B/docker"; mv "$T/conf.keep" "$T/hl/dr.conf"; rm -rf "$B/zstd" /mnt/pool1/projects
+
+  # the daily check: no answer about the web port is a problem, not "ok"
+  run standby-check.sh; L=/mnt/pool1/backups/logs/standby-check.log
+  grep -q "PROBLEM: peer GUI is on port 80, or" $L && ! grep -q "ok: peer GUI port" $L && ok "daily check: an unreadable web port is not ok" || fail "web port: $(grep GUI $L)"
 
   # demote: stops nothing when it cannot finish, and never goes on while a VM still runs
   run demote.sh

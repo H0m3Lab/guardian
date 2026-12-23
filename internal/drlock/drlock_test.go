@@ -7,6 +7,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -145,6 +146,7 @@ func TestConcurrentAcquireOneWins(t *testing.T) {
 type fakeMember struct {
 	name   string
 	refuse bool
+	lost   bool // takes the lock, but its answer never arrives
 	held   bool
 	log    *[]string
 }
@@ -156,6 +158,9 @@ func (f *fakeMember) Acquire(id, action string, _ time.Duration) error {
 		return errors.New("held")
 	}
 	f.held = true
+	if f.lost {
+		return errors.New("timed out")
+	}
 	return nil
 }
 func (f *fakeMember) Release(id string) error {
@@ -172,8 +177,7 @@ func TestAcquireAllOrderAndRollback(t *testing.T) {
 	if err := AcquireAll([]Member{b, a}, "x1", "promote", time.Minute); err == nil {
 		t.Fatal("must fail when one member refuses")
 	}
-	want := []string{"acquire srv-a", "acquire srv-b", "release srv-a"}
-	if len(log) != 3 || log[0] != want[0] || log[1] != want[1] || log[2] != want[2] {
+	if got := strings.Join(log, ", "); got != "acquire srv-a, acquire srv-b, release srv-b, release srv-a" {
 		t.Fatalf("order/rollback wrong: %v", log)
 	}
 	if a.held {
@@ -183,6 +187,18 @@ func TestAcquireAllOrderAndRollback(t *testing.T) {
 	b.refuse = false
 	if err := AcquireAll([]Member{b, a}, "x1", "promote", time.Minute); err != nil || !a.held || !b.held {
 		t.Fatal("both should be held", err)
+	}
+}
+
+// A server that took the lock but whose answer got lost must not keep it: only OVERRIDE or a reboot would clear it.
+func TestLostAnswerIsGivenBack(t *testing.T) {
+	var log []string
+	a, b := &fakeMember{name: "srv-a", log: &log}, &fakeMember{name: "srv-b", lost: true, log: &log}
+	if err := AcquireAll([]Member{a, b}, "x1", "drill", time.Minute); err == nil {
+		t.Fatal("a lost answer is not a yes")
+	}
+	if a.held || b.held {
+		t.Fatalf("lock left behind: srv-a %v, srv-b %v (%v)", a.held, b.held, log)
 	}
 }
 

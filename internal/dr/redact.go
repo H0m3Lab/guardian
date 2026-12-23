@@ -8,6 +8,7 @@ package dr
 
 import (
 	"bufio"
+	"bytes"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -24,16 +25,20 @@ type Redactor struct {
 	inPEM bool
 }
 
-// Shapes of secrets whose value is not known. An unquoted value is hidden up to the first space, comma or semicolon.
+// Shapes of secrets whose value is not known. How much of the line goes with the value: see hideKV.
 // Proven: redact_test.go TestRedactorHidesCredentialShapes, TestRedactorJSONAndPush, TestPWDKeysAreHidden.
 var (
-	// KEY=value / KEY: value where the key looks secret
-	kvRE = regexp.MustCompile(`(?i)\b([A-Z0-9_.-]*(PASS|PASSWD|PASSWORD|PWD|SECRET|TOKEN|API_?KEY|PRIVATE_?KEY|ACCESS_?KEY|DSN|CREDENTIAL)[A-Z0-9_.-]*)(\s*[=:]\s*)("[^"]*"|'[^']*'|[^\s,;]+)`)
+	// KEY= / KEY: where the key looks secret
+	kvRE = regexp.MustCompile(`(?i)\b([A-Z0-9_.-]*(PASS|PASSWD|PASSWORD|PWD|SECRET|TOKEN|API_?KEY|PRIVATE_?KEY|ACCESS_?KEY|DSN|CREDENTIAL)[A-Z0-9_.-]*)(\s*[=:]\s*)`)
+	// a key that IS a secret by name ("db_password"), not one that only contains such a word ("passbolt")
+	secretKeyRE = regexp.MustCompile(`(?i)(PASS|PASSWD|PASSWORD|PWD|SECRET|TOKEN|KEY|DSN|CREDENTIALS?)$`)
+	// a value in quotes, with anything glued to it
+	quotedRE = regexp.MustCompile(`^("(\\.|[^"\\])*"|'[^']*')\S*`)
 	// -p<password> / -p "<password>" / --password=<x> on command lines (mysql style)
 	dashPRE = regexp.MustCompile(`(\s-p)("[^"]*"|'[^']*'|\S+)`)
 	pwFlag  = regexp.MustCompile(`(?i)(--password[= ])("[^"]*"|'[^']*'|\S+)`)
 	// scheme://user:password@host
-	urlRE = regexp.MustCompile(`([a-zA-Z][a-zA-Z0-9+.-]*://[^/\s:@]*:)([^@\s/]+)(@)`)
+	urlRE = regexp.MustCompile(`([a-zA-Z][a-zA-Z0-9+.-]*://[^/\s:@]*:)([^\s/]+)(@)`)
 	// Authorization: Bearer xxx / Basic xxx, and bare "Bearer xxx"
 	authRE = regexp.MustCompile(`(?i)(authorization\s*[:=]\s*|bearer\s+|basic\s+)([A-Za-z0-9._~+/=-]{8,})`)
 	// JSON: "db_password": "x" (team review 2026-12-09)
@@ -80,7 +85,7 @@ func (r *Redactor) Line(line string) string {
 		line = strings.ReplaceAll(line, v, mask)
 	}
 	line = urlRE.ReplaceAllString(line, "${1}"+mask+"${3}")
-	line = kvRE.ReplaceAllString(line, "${1}${3}"+mask)
+	line = hideKV(line)
 	line = pwFlag.ReplaceAllString(line, "${1}"+mask)
 	line = dashPRE.ReplaceAllStringFunc(line, func(m string) string {
 		v := dashPRE.FindStringSubmatch(m)[2]
@@ -93,6 +98,32 @@ func (r *Redactor) Line(line string) string {
 	line = jsonRE.ReplaceAllString(line, "${1}\""+mask+"\"")
 	line = pushRE.ReplaceAllString(line, "${1}"+mask)
 	return line
+}
+
+// hideKV hides the value after every secret-looking key. An unquoted value has no clear end (a passphrase holds spaces,
+// commas, anything), so the rest of the line goes with it: rather too much hidden than half a password shown. Only after a
+// colon behind a word that merely contains such a word ("passbolt: image missing") just the next word goes, because that
+// is ordinary text. Proven: redact_test.go TestUnquotedSecretIsHiddenWhole.
+func hideKV(line string) string {
+	var b strings.Builder
+	for {
+		m := kvRE.FindStringSubmatchIndex(line)
+		if m == nil || m[1] == len(line) { // no key, or a key without a value
+			break
+		}
+		key, sep, rest := line[m[2]:m[3]], line[m[6]:m[7]], line[m[1]:]
+		n := len(rest)
+		if q := quotedRE.FindString(rest); q != "" {
+			n = len(q)
+		} else if !strings.Contains(sep, "=") && !secretKeyRE.MatchString(key) {
+			if i := strings.IndexAny(rest, " \t"); i >= 0 {
+				n = i
+			}
+		}
+		b.WriteString(line[:m[1]] + mask)
+		line = rest[n:]
+	}
+	return b.String() + line
 }
 
 // EnvSecrets reads the values of secret-looking keys from every .env file one level below each dir
@@ -119,12 +150,76 @@ func EnvSecrets(dirs []string) []string {
 				if !ok || !keyRE.MatchString(k) {
 					continue
 				}
-				out = append(out, strings.Trim(strings.TrimSpace(v), `"'`))
+				v = strings.TrimSpace(v)
+				out = append(out, strings.Trim(v, `"'`))
+				if i := strings.Index(v, " #"); i > 0 { // a comment behind it: the value alone is what the output shows
+					out = append(out, strings.Trim(strings.TrimSpace(v[:i]), `"'`))
+				}
 			}
 			fh.Close()
 		}
 	}
 	return out
+}
+
+// --- Whole lines only ---
+
+// MaxLine is the longest line that is shown. A longer one is replaced by a note: cut into pieces, a secret at a cut would
+// pass the filter in two halves.
+const MaxLine = 1 << 20
+
+// LineWriter collects what is written to it and gives Emit one whole line at a time, without its line break. It never
+// holds more than MaxLine bytes. A lone carriage return (a progress display) ends a line too, so it can be followed while it
+// runs. Proven: lines_test.go TestLineWriterNeverCutsALine, TestLineWriterFollowsProgress.
+type LineWriter struct {
+	Emit func(string)
+	buf  []byte
+	over bool // this line is too long: drop it up to its end
+	cr   bool // the last byte was a carriage return: a line feed right behind it belongs to the same line end
+}
+
+func (w *LineWriter) Write(p []byte) (int, error) {
+	n := len(p)
+	for len(p) > 0 {
+		if w.cr && p[0] == '\n' {
+			w.cr, p = false, p[1:]
+			continue
+		}
+		w.cr = false
+		i := bytes.IndexAny(p, "\r\n")
+		part := p
+		if i >= 0 {
+			part = p[:i]
+		}
+		if w.over || len(w.buf)+len(part) > MaxLine {
+			w.over, w.buf = true, nil
+		} else {
+			w.buf = append(w.buf, part...)
+		}
+		if i < 0 {
+			break
+		}
+		w.end()
+		w.cr = p[i] == '\r'
+		p = p[i+1:]
+	}
+	return n, nil
+}
+
+// Flush gives out a last line that has no line break.
+func (w *LineWriter) Flush() {
+	if w.over || len(w.buf) > 0 {
+		w.end()
+	}
+}
+
+func (w *LineWriter) end() {
+	if w.over {
+		w.Emit("[a line of more than 1 MiB is left out]")
+	} else {
+		w.Emit(string(w.buf))
+	}
+	w.over, w.buf = false, w.buf[:0]
 }
 
 // --- Keeping the start and the end of a long output ---

@@ -89,9 +89,12 @@ bash /boot/config/guardian/boot-guard.sh
 
 1. Put `dr-scripts/` on the pool at the **same path** on both servers (for example `/mnt/<POOL>/dr-scripts`), then
    `chown -R root:root`, `chmod -R go-w` and `chmod +x *.sh` in that folder. They run as root, so Guardian refuses scripts, or a
-   scripts folder, that anyone but root can change. It does not check the folders above: on Unraid the top of a pool is
-   often writable for everyone, and a folder there is also a share. Do not export that share, and do not map it into a
-   container.
+   scripts folder, that anyone but root can change. The folders above are a different matter: on Unraid the top of a pool
+   is often writable for everyone, so somebody could rename your folder and put another one in its place. Guardian does
+   not refuse that, but the Disaster Recovery page says so. The cure is a dataset of its own directly on the pool
+   (`zfs create <POOL>/dr-scripts` **before** you copy the scripts, on both servers): a mounted folder cannot be renamed.
+   A folder there is also a share: do not export it, and do not map it into a container. Such a dataset is not replicated,
+   so copy a changed script to both servers.
 2. On the standby, stop Docker and the VM manager (Settings), so nothing writes to the datasets that are about to
    be received.
 3. On the primary: `bash /mnt/<POOL>/dr-scripts/seed.sh` (one full copy of every dataset; datasets the standby

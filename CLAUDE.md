@@ -49,13 +49,17 @@ docs/                runbook.md, dr-setup.md, status-summary-v1.md
 |---|---|
 | Format check | `gofmt -l .` (must print nothing) |
 | Vet / test | `go vet ./...` / `go test ./...` |
+| Data races | `CGO_ENABLED=1 go test -race ./...` (needs a C compiler) |
 | DR settings test | `bash tests/dr-conf.sh` |
 | DR safety test | `sudo bash tests/dr-safety.sh` (throwaway machine or container: needs root) |
 | Lint scripts | `shellcheck -S warning -x dr-scripts/*.sh tests/*.sh scripts/*.sh plugin/src/etc/rc.d/rc.guardian` |
 | Package | `scripts/package.sh <version> "<note>"` (add `--local` for a manifest without GitHub URLs) |
 
-CI (`.github/workflows/ci.yml`) runs gofmt, vet, tests, build, ShellCheck, the DR settings test, `php -l` and gitleaks.
-Keep it green. CI does not run the multi-server integration harness (real SSH between containers, simulated `zfs`);
+CI (`.github/workflows/ci.yml`) runs gofmt, vet, tests (also with the race detector), build, ShellCheck, the DR settings test, `php -l` and gitleaks.
+Keep it green. The tests that need root (`start_test.go`, the
+ownership tests and `TestLooseParent` in `internal/dr`) run in CI too, because its Go container runs as root; run as a normal
+user they are skipped. The mount part of `TestLooseParent` needs a `--privileged` container: the maintainer runs it before a release.
+`.gitignore` drops files named `secrets*`: never call a test file that. CI does not run the multi-server integration harness (real SSH between containers, simulated `zfs`);
 the maintainer runs it before each release.
 
 ## Configuration
@@ -81,6 +85,8 @@ CHANGELOG line. Older settings files must keep loading (see `dr.homelab_dir` →
 - The config export copies a fixed list of files, never secrets, and nothing the other server answers is evaluated by
   the shell (check with `is_num` before `$(( ))`). Keep `tests/dr-safety.sh` passing.
 - Scripts run as root only when root alone can change them and their folder (`internal/dr` `CheckScript`).
+- Paired servers may run different versions for a while and refuse unknown fields in each other's reports: never add a
+  field to `drobs.Facts`, `cluster.Report` or another peer message without a new report schema.
 - The schedule switch keeps a rollback copy and writes the original back on switch-off and on plugin removal.
 - Pairing edits only Guardian's own `authorized_keys` lines; every other line stays byte-identical.
 - Settings changes create a version; import and restore never touch pairing or credentials.

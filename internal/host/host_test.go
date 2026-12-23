@@ -62,3 +62,46 @@ color="grey-off"
 		t.Fatalf("got %v", got)
 	}
 }
+
+// One of the two sources fails: its part must be named, not just be gone. No zpool command, or no ZFS module, is normal.
+func TestOneFailedSourceIsShown(t *testing.T) {
+	oldIni, oldZFS := DisksINI, ZFSLoaded
+	defer func() { DisksINI, ZFSLoaded = oldIni, oldZFS }()
+	dir := t.TempDir()
+	good := filepath.Join(dir, "disks.ini")
+	os.WriteFile(good, []byte("[\"disk1\"]\nname=\"disk1\"\ndevice=\"sdb\"\nstatus=\"DISK_OK\"\ncolor=\"green-on\"\n"), 0o600)
+	bin := filepath.Join(dir, "bin")
+	os.MkdirAll(bin, 0o755)
+	t.Setenv("PATH", bin)
+	zpool := func(body string) { os.WriteFile(filepath.Join(bin, "zpool"), []byte("#!/bin/sh\n"+body+"\n"), 0o755) }
+	for _, c := range []struct {
+		name, ini, zpool, zfs string
+		warn                  string
+	}{
+		{"both fine", good, "echo 'tank ONLINE 5%'", dir, ""},
+		{"no disk list", filepath.Join(dir, "none"), "echo 'tank ONLINE 5%'", dir, "Disk list"},
+		{"zpool fails", good, "exit 1", dir, "ZFS pools"},
+		{"ZFS not loaded", good, "exit 1", filepath.Join(dir, "none"), ""},
+		{"no zpool command", good, "", dir, ""},
+	} {
+		if c.zpool == "" {
+			os.Remove(filepath.Join(bin, "zpool"))
+		} else {
+			zpool(c.zpool)
+		}
+		DisksINI, ZFSLoaded = c.ini, c.zfs
+		items, err := Collect(context.Background(), "t", time.Now())
+		if err != nil {
+			t.Fatalf("%s: %v", c.name, err)
+		}
+		warn := ""
+		for _, it := range items {
+			if it.State == model.Warning {
+				warn += it.Name
+			}
+		}
+		if warn != c.warn {
+			t.Errorf("%s: warning %q, want %q", c.name, warn, c.warn)
+		}
+	}
+}

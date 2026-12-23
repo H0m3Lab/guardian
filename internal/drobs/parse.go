@@ -414,13 +414,19 @@ var projectsRe = regexp.MustCompile(`(?m)^PROJECTS="?(/[A-Za-z0-9_./-]+)"?\s*(?:
 // LibFromConf returns the same variables ParseLib gives for standby-lib.sh, read from dr.conf.
 // Proven: conf_test.go TestLibFromConfDefaultsAndAllowlist, TestLibFromConfStateNotFromFile.
 func LibFromConf(conf, scriptsDir, drDir string) (vars map[string]string, unparsed []string) {
-	vars, _ = ParseLib(conf)
+	vars, bad := ParseLib(conf)
 	if m := projectsRe.FindStringSubmatch(conf); m != nil { // optional, so not one of the LibVars that must be there
 		vars["PROJECTS"] = m[1]
 	}
+	// A setting that is in the file but could not be read stays "not parsed": with the default instead, the observer would
+	// look at another folder, or at fewer datasets, than the scripts use. Proven: conf_test.go TestBadSettingIsNotTheDefault.
+	broken := func(k string) bool {
+		_, ok := vars[k]
+		return !ok && contains(bad, k) && regexp.MustCompile(`(?m)^\s*`+k+`=`).MatchString(conf)
+	}
 	pool := vars["POOL"]
 	def := func(k, v string) {
-		if vars[k] == "" && v != "" {
+		if vars[k] == "" && v != "" && !broken(k) {
 			vars[k] = v
 		}
 	}
@@ -432,7 +438,7 @@ func LibFromConf(conf, scriptsDir, drDir string) (vars map[string]string, unpars
 		vars["STATE"] = vars["OUT"] + "/state" // fixed in the scripts, never read from the file
 	}
 	vars["SB"], vars["HL"] = scriptsDir, drDir
-	if _, ok := vars["NIGHT_DS"]; !ok {
+	if _, ok := vars["NIGHT_DS"]; !ok && !broken("NIGHT_DS") {
 		vars["NIGHT_DS"] = "" // optional in dr.conf
 	}
 	for _, v := range LibVars {

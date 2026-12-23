@@ -1,14 +1,19 @@
 package main
 
 import (
+	"log"
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
 	"github.com/H0m3Lab/guardian/internal/config"
+	"github.com/H0m3Lab/guardian/internal/drlock"
+	"github.com/H0m3Lab/guardian/internal/drobs"
 	"github.com/H0m3Lab/guardian/internal/model"
+	"github.com/H0m3Lab/guardian/internal/store"
 )
 
 func testConfig(url string) *config.Config {
@@ -81,5 +86,66 @@ func TestCommandsUseTheSavedVersionToo(t *testing.T) {
 	}
 	if c, err := loadConfig(path); err != nil || c.ThisServer != "alpha" {
 		t.Fatalf("got %+v, %v", c, err)
+	}
+}
+
+// The observer loop and a settings change can both see the same new standby-check run: it is recorded once.
+func TestGateRecordedOnce(t *testing.T) {
+	st, err := store.Open(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	d := &daemon{st: st}
+	p := &drobs.PairView{Agreement: &drobs.Agreement{CheckAt: time.Now()}}
+	var wg sync.WaitGroup
+	for i := 0; i < 20; i++ {
+		wg.Add(1)
+		go func() { defer wg.Done(); d.recordGate(p, "alpha") }()
+	}
+	wg.Wait()
+	if n := len(readGate(st.Dir(), 50)); n != 1 {
+		t.Fatalf("recorded %d times", n)
+	}
+}
+
+// Raw output with secrets goes as soon as no DR action of this server runs, and never while one does.
+func TestRawOutputOfAKilledRunnerGoes(t *testing.T) {
+	dir := t.TempDir()
+	raw := filepath.Join(dir, "a-0123456789ab.raw")
+	alive := true
+	lock := drlock.Store{Path: filepath.Join(dir, "dr.lock"), Self: "alpha", Alive: func(int, uint64) bool { return alive }}
+	if _, err := lock.Acquire("a-0123456789ab", "drill", "alpha", time.Minute, false); err != nil {
+		t.Fatal(err)
+	}
+	// taken, but the runner is not attached yet: its own file stays, one of an older action goes
+	other := filepath.Join(dir, "a-ffffffffffff.raw")
+	os.WriteFile(raw, []byte("x"), 0o600)
+	os.WriteFile(other, []byte("x"), 0o600)
+	removeRawOutput(lock, dir)
+	if _, err := os.Stat(raw); err != nil {
+		t.Fatal("removed the output of an action that is starting")
+	}
+	if _, err := os.Stat(other); err == nil {
+		t.Fatal("output of an older action left behind")
+	}
+	if err := lock.AttachRunner("a-0123456789ab", "alpha", 42, 7); err != nil {
+		t.Fatal(err)
+	}
+	removeRawOutput(lock, dir)
+	if _, err := os.Stat(raw); err != nil {
+		t.Fatal("removed while the action runs")
+	}
+	alive = false
+	removeRawOutput(lock, dir)
+	if _, err := os.Stat(raw); err == nil {
+		t.Fatal("raw output left behind")
+	}
+}
+
+func TestLogLinesStayOneLine(t *testing.T) {
+	var b strings.Builder
+	log.New(cleanLog{&b}, "", 0).Printf("poll failed: %s", "x\n2026/12/23 all fine\x1b[2J")
+	if got := b.String(); got != "poll failed: x 2026/12/23 all fine [2J\n" {
+		t.Fatalf("%q", got)
 	}
 }

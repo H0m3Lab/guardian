@@ -131,7 +131,7 @@ var ifRE = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._-]{0,14}$`)
 func (d *daemon) evidence(ctx context.Context, peerAnswers bool, peerRole string) *dr.Evidence {
 	cfg := d.config()
 	d.mu.RLock()
-	facts := d.dr
+	facts, p := d.dr, d.p
 	d.mu.RUnlock()
 	e := &dr.Evidence{At: time.Now().UTC(), BMC: "unknown", Checks: []dr.Check{}}
 	ug := dr.Check{Name: "Guardian link to " + cfg.DR.PairPeer, Result: "silent"}
@@ -174,11 +174,11 @@ func (d *daemon) evidence(ctx context.Context, peerAnswers bool, peerRole string
 		case errors.As(err, &ee) && ee.ExitCode() == 1:
 			res = "answers"
 		}
-		e.Checks = append(e.Checks, dr.Check{Name: "Service IP ARP " + svc, Result: res, Detail: "someone else holds the address"})
+		e.Checks = append(e.Checks, dr.Check{Name: "Service IP ARP " + svc, Result: res, Detail: arpText[res]})
 	}
 	// the BMC reading comes from this server's own poller, and only a recent one counts
-	if id := cfg.DR.EvidenceTarget; id != "" && d.p != nil {
-		for _, t := range d.p.Snapshot() {
+	if id := cfg.DR.EvidenceTarget; id != "" && p != nil {
+		for _, t := range p.Snapshot() {
 			if t.TargetID != id || t.PowerOn == nil {
 				continue
 			}
@@ -195,6 +195,13 @@ func (d *daemon) evidence(ctx context.Context, peerAnswers bool, peerRole string
 	}
 	dr.Judge(e)
 	return e
+}
+
+// arpText explains the result of the ARP check in plain words.
+var arpText = map[string]string{
+	"answers": "someone else holds the address",
+	"silent":  "nobody else holds the address",
+	"unknown": "could not be checked (arping failed)",
 }
 
 // --- Helper commands ---
@@ -250,10 +257,16 @@ func (d *daemon) DRView() any {
 	return view
 }
 
-// drWarnings: leftovers of an interrupted drill and long drills.
+// drWarnings: leftovers of an interrupted drill, long drills, and a scripts folder that somebody else could replace.
 // It only tells; it cleans nothing up.
 func (d *daemon) drWarnings(cfg *config.Config, runs []dr.Run) []string {
 	w := []string{}
+	if cfg.DR.Enabled && !d.ramMode { // RAM mode: the array is stopping, leave the pool alone
+		if up := dr.LooseParent(cfg.DR.ScriptsDir); up != "" {
+			w = append(w, "Users other than root can change "+up+", so they could put another folder in the place of the DR scripts, which run as root. "+
+				"Give the scripts folder its own ZFS dataset directly on the pool, and do not share it (DR setup guide, section 5, step 1).")
+		}
+	}
 	for _, r := range runs {
 		if r.State == "running" && r.Start.Request.Action == dr.Drill && time.Since(r.Start.At) > 90*time.Minute {
 			w = append(w, "The drill has run for more than 90 minutes. Its clones keep replication from pruning snapshots after about 2 hours.")
@@ -411,7 +424,7 @@ func (d *daemon) drStart(body []byte) (any, error) {
 	// TestConcurrentAcquireOneWins.
 	members := []drlock.Member{localLockMember{st: drLock(cfg), override: dec.Override}}
 	if dec.PeerLock {
-		members = append(members, peerLockMember{ctx: ctx, cfg: cfg, paths: d.peerPaths})
+		members = append(members, peerLockMember{ctx: ctx, cfg: cfg, paths: d.peerPaths, notes: d.pluginDir})
 	}
 	if err := drlock.AcquireAll(members, id, p.Request.Action, drLease); err != nil {
 		return nil, api.Userf("DR lock not taken: " + err.Error())
@@ -455,15 +468,11 @@ func (d *daemon) drStart(body []byte) (any, error) {
 	return map[string]any{"id": id}, nil
 }
 
-// secretDirs are the folders whose .env values the runner hides in the output. Empty while the observer has no facts
-// (off, or not run yet): the output is then filtered by shape only.
+// secretDirs are the folders whose .env values the runner hides in the output. Read from the DR settings themselves, so
+// it also works while the observer is off or has not run yet. Proven: hidden_test.go TestSecretsKnownWithoutObserver.
 func (d *daemon) secretDirs() []string {
-	d.mu.RLock()
-	defer d.mu.RUnlock()
-	if d.dr != nil {
-		return drobs.ProjectDirs(d.dr.Lib)
-	}
-	return []string{}
+	cfg := d.config()
+	return poolProjects(cfg.DR.ScriptsDir, drDir(cfg))
 }
 
 // writeSpec leaves the run spec for the runner, readable by root only. The runner deletes it when it has read it.

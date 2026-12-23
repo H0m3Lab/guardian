@@ -233,3 +233,26 @@ func TestSettingsHashSeesAChange(t *testing.T) {
 		t.Fatal("a changed dr.conf goes unnoticed")
 	}
 }
+
+// A power cut leaves half a line; the next record must not be glued to it.
+func TestHistoryAfterAHalfLine(t *testing.T) {
+	h := History{Path: filepath.Join(t.TempDir(), "actions.jsonl")}
+	if err := h.Append(Record{ID: "a-1", Event: "started"}); err != nil {
+		t.Fatal(err)
+	}
+	f, _ := os.OpenFile(h.Path, os.O_APPEND|os.O_WRONLY, 0o600)
+	f.WriteString(`{"id":"a-2","event":"star`)
+	f.Close()
+	for _, id := range []string{"a-3", "a-4"} {
+		if err := h.Append(Record{ID: id, Event: "started"}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	recs, err := h.All()
+	if err != nil || len(recs) != 3 || recs[1].ID != "a-3" {
+		t.Fatalf("records %+v (%v)", recs, err)
+	}
+	if b, _ := os.ReadFile(h.Path); strings.Contains(string(b), "\n\n") {
+		t.Errorf("empty line written: %q", b)
+	}
+}

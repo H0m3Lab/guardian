@@ -26,7 +26,7 @@ type Member struct {
 }
 
 // clock is "now" on the member's clock, so times the member wrote down itself keep their right age when the clocks
-// differ. A received snapshot keeps the primary's creation time, so its age still shifts with the difference.
+// differ. A received snapshot keeps the primary's creation time, so its age is taken with the primary's clock.
 func (m Member) clock(now time.Time) time.Time {
 	if m.GeneratedAt.IsZero() || m.FetchedAt.IsZero() {
 		return now
@@ -95,6 +95,9 @@ type PairView struct {
 	Members   []Member     `json:"members"`
 }
 
+// clockSlack is how far in the future a snapshot may seem to be before the clocks are doubted.
+const clockSlack = 5 * time.Minute
+
 // AgreementWindow: how long after a standby-check run the observer is compared with it (M2 gate).
 const AgreementWindow = 30 * time.Minute
 
@@ -154,10 +157,23 @@ func ComparePair(p, s Member, allowContainers []string, now time.Time) PairView 
 		add("pool", "Standby pool health", "critical", "peer pool: not mounted (array stopped?)", true)
 	}
 
+	// --- Settings the observer could not read: the parts of this view that need them are missing ---
+	// Proven: drobs_test.go TestUnreadSettingIsShown.
+	for _, m := range []Member{p, s} {
+		if m.Facts != nil && m.Reachable && m.Facts.PoolMounted && len(m.Facts.LibUnparsed) > 0 {
+			add("settings:"+m.Server, "DR settings "+m.Server, "warning", m.Server+": DR settings not understood: "+strings.Join(m.Facts.LibUnparsed, " "), false)
+		}
+	}
+
 	// --- Datasets: age, common snapshot and read-only on the standby ---
 	// Every dataset either server replicates: one that is set up on the primary only has no copy, and must show.
 	// Proven: drobs_test.go TestDatasetOnlyOnThePrimaryIsShown.
-	sClock := s.clock(now)
+	// The snapshots were made on the primary and keep its time, also on the standby. Without a report from the primary the
+	// standby's clock has to do. Proven: drobs_test.go TestSnapshotAgeUsesThePrimarysClock.
+	snapClock := s.clock(now)
+	if pf != nil {
+		snapClock = p.clock(now)
+	}
 	pds := map[string]Dataset{}
 	if pf != nil {
 		for _, d := range pf.Datasets {
@@ -201,6 +217,7 @@ func ComparePair(p, s Member, allowContainers []string, now time.Time) PairView 
 		}
 		if sf != nil && s.Reachable {
 			var snaps []Snap
+			var future time.Duration
 			ro := ""
 			if sd != nil && sf.PoolMounted {
 				snaps, ro = sd.Snaps, sd.ReadOnly
@@ -209,7 +226,13 @@ func ComparePair(p, s Member, allowContainers []string, now time.Time) PairView 
 			if len(snaps) > 0 {
 				last := snaps[len(snaps)-1]
 				row.StandbyLatest, row.StandbyAt = last.Name, last.Creation
-				row.AgeS = int64(sClock.Sub(last.Creation).Seconds())
+				row.AgeS = int64(snapClock.Sub(last.Creation).Seconds())
+				// The two clocks are never exactly equal: a little "in the future" is just new. Much more means a clock was
+				// changed, and then nobody can say how old it is.
+				if row.AgeS < 0 {
+					future = time.Duration(-row.AgeS) * time.Second
+					row.AgeS = 0
+				}
 				// Can the next replication continue from here? The standby's newest snapshot must be among the
 				// primary's reported snapshots (the last 12) with the same GUID; the same name alone could be another
 				// snapshot. Proven (other GUID): drobs_test.go TestComparePairVerdicts.
@@ -236,7 +259,11 @@ func ComparePair(p, s Member, allowContainers []string, now time.Time) PairView 
 			}
 			// No snapshot (age below 0) is stale, never fresh. Proven: drobs_test.go TestComparePairVerdicts.
 			lim := time.Duration(row.LimitS) * time.Second
-			if row.AgeS >= 0 && time.Duration(row.AgeS)*time.Second <= lim {
+			if future > clockSlack {
+				row.State = "warning"
+				add("fresh:"+d.Name, "Replicated "+d.Name, "warning", fmt.Sprintf("%s: the newest snapshot is dated %d min in the future, so its age is not known - check the clock of both servers",
+					d.Name, int(future.Minutes())), false)
+			} else if row.AgeS >= 0 && time.Duration(row.AgeS)*time.Second <= lim {
 				row.State = "ok"
 				add("fresh:"+d.Name, "Replicated "+d.Name, "ok", fmt.Sprintf("%s on peer is %d min old", d.Name, row.AgeS/60), true)
 			} else {
@@ -296,10 +323,14 @@ func ComparePair(p, s Member, allowContainers []string, now time.Time) PairView 
 		} else {
 			add("license", "Standby license", "warning", "peer only has a Trial license", true)
 		}
-		if sf.GUIPort != "80" {
-			add("port", "Standby GUI port", "ok", "peer GUI port "+sf.GUIPort, true)
-		} else {
+		// no PORT line means Unraid's default, 80. Proven: drobs_test.go TestNoGUIPortIsNotOK
+		switch sf.GUIPort {
+		case "80":
 			add("port", "Standby GUI port", "warning", "peer GUI is on port 80", true)
+		case "":
+			add("port", "Standby GUI port", "warning", "peer GUI is on port 80, or its port could not be read", true)
+		default:
+			add("port", "Standby GUI port", "ok", "peer GUI port "+sf.GUIPort, true)
 		}
 		// The standby must not run the real apps: they start only through promote.sh. Docker may run there for the
 		// containers the admin allows. Proven: drobs_test.go TestComparePairVerdicts.
@@ -402,7 +433,7 @@ func ComparePair(p, s Member, allowContainers []string, now time.Time) PairView 
 			if d.Set == "nightly" {
 				lim = 26 * time.Hour
 			}
-			if len(d.Snaps) == 0 || sClock.Sub(d.Snaps[len(d.Snaps)-1].Creation) > lim {
+			if len(d.Snaps) == 0 || snapClock.Sub(d.Snaps[len(d.Snaps)-1].Creation) > lim {
 				add("arrive:"+d.Name, "Arriving "+d.Name, "critical", d.Name+": nothing received for over "+lim.String()+" - is the primary down?", false)
 			}
 		}

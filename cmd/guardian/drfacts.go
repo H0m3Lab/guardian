@@ -9,6 +9,7 @@ package main
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"os"
@@ -138,13 +139,27 @@ type peerLockMember struct {
 	ctx   context.Context
 	cfg   *config.Config
 	paths peer.Paths
+	notes string                                                    // the plugin folder; notes of locks to give back go in its actions folder
+	call  func(ctx context.Context, args ...string) ([]byte, error) // nil = over the peer link (tests replace it)
 }
+
+// lockRefused is a "no" from the other server itself. Any other error means its answer is not known.
+type lockRefused string
+
+func (e lockRefused) Error() string { return string(e) }
 
 func (m peerLockMember) Name() string { return m.cfg.DR.PairPeer }
 
 // op sends one lock request. A refusal and a broken link both come back as an error, so neither counts as locked.
 func (m peerLockMember) op(args ...string) error {
-	b, _, err := peerCall(m.ctx, m.cfg, m.paths, 20*time.Second, append([]string{"lock"}, args...)...)
+	call := m.call
+	if call == nil {
+		call = func(ctx context.Context, args ...string) ([]byte, error) {
+			b, _, err := peerCall(ctx, m.cfg, m.paths, 20*time.Second, args...)
+			return b, err
+		}
+	}
+	b, err := call(m.ctx, append([]string{"lock"}, args...)...)
 	if err != nil {
 		return err
 	}
@@ -153,17 +168,112 @@ func (m peerLockMember) op(args ...string) error {
 		return fmt.Errorf("unexpected lock reply")
 	}
 	if !r.OK {
-		return fmt.Errorf("%s", r.Error)
+		return lockRefused(r.Error)
 	}
 	return nil
 }
 
+// --- Giving the pair member's lock back, also when the link is down ---
+//
+// A lock the other server never hears back about would show there as stale, and only OVERRIDE or a reboot would clear it.
+// So each release is noted on the flash first, and the daemon repeats it until the other server has answered. Safe to
+// repeat: the other server frees only the lease with this id, and an id is used once.
+
+// unlockNote is the file that says "this lock on the pair member still has to be given back". It holds that server's name.
+func (m peerLockMember) unlockNote(id string) string {
+	return filepath.Join(m.notes, "actions", id+".unlock")
+}
+
+func (m peerLockMember) writeUnlockNote(id string) {
+	p := m.unlockNote(id)
+	if err := os.MkdirAll(filepath.Dir(p), 0o700); err != nil {
+		return
+	}
+	if err := os.WriteFile(p, []byte(m.Name()+"\n"), 0o600); err != nil {
+		appendLog("DR lock %s on %s: note not written: %v", id, m.Name(), err)
+	}
+}
+
+// answered: the other server itself said yes or no, so there is nothing left to repeat.
+func answered(err error) bool {
+	var no lockRefused
+	return err == nil || errors.As(err, &no)
+}
+
+// unlockSettle: a request whose answer got lost can still arrive a little later, so a note younger than this is kept for
+// one more release. Longer than one lock request can take.
+const unlockSettle = time.Minute
+
+// unlockGiveUp ends the repeating for a server that never answers properly again. A server that was off meanwhile has lost
+// the lock anyway: it is in RAM.
+const unlockGiveUp = 30 * 24 * time.Hour
+
+// retryUnlocks gives back the locks that are still noted. The daemon calls it every minute.
+// Proven: lock_test.go TestPeerLockIsGivenBackLater, TestLateAcquireIsGivenBackToo.
+func retryUnlocks(m peerLockMember, now time.Time) {
+	files, _ := filepath.Glob(m.unlockNote("*"))
+	for _, f := range files {
+		id := strings.TrimSuffix(filepath.Base(f), ".unlock")
+		b, err := os.ReadFile(f)
+		fi, serr := os.Stat(f)
+		if err != nil || serr != nil {
+			continue
+		}
+		if !drlock.ValidID(id) || strings.TrimSpace(string(b)) != m.Name() { // paired with another server since
+			_ = os.Remove(f)
+			continue
+		}
+		age := now.Sub(fi.ModTime())
+		if age >= 0 && age < unlockSettle {
+			continue
+		}
+		if age > unlockGiveUp {
+			_ = os.Remove(f)
+			appendLog("DR lock %s on %s: no answer for 30 days, not tried again", id, m.Name())
+			continue
+		}
+		if err := m.op("release", id); answered(err) {
+			_ = os.Remove(f)
+			appendLog("DR lock %s on %s given back: %s", id, m.Name(), errOrOK(err))
+		}
+	}
+}
+
 // The lease length is not sent: the other server uses its own fixed one.
 func (m peerLockMember) Acquire(id, action string, _ time.Duration) error {
-	return m.op("acquire", id, action)
+	err := m.op("acquire", id, action)
+	if !answered(err) { // it may have the lock, or still take it when the request arrives late
+		m.writeUnlockNote(id)
+	}
+	return err
 }
-func (m peerLockMember) Release(id string) error { return m.op("release", id) }
-func (m peerLockMember) Renew(id string) error   { return m.op("renew", id) }
+
+// releaseAgain is how long a release may take right after the other server failed to answer: enough when only its answer
+// got lost, and the admin does not wait long for the refusal when the link is down. The note covers the rest.
+const releaseAgain = 5 * time.Second
+
+// Release gives the lock back now; when the other server does not answer, the note makes the daemon repeat it.
+// It has its own time: the request that took the lock may be the one that used all of m.ctx. Proven: lock_test.go
+// TestReleaseHasItsOwnTime, TestRefusedStartDoesNotWaitTwice.
+func (m peerLockMember) Release(id string) error {
+	_, err := os.Stat(m.unlockNote(id))
+	noted := err == nil
+	if !noted {
+		m.writeUnlockNote(id) // before trying, so a crash right here loses nothing
+	}
+	m.ctx = context.WithoutCancel(m.ctx)
+	if noted {
+		ctx, cancel := context.WithTimeout(m.ctx, releaseAgain)
+		defer cancel()
+		m.ctx = ctx
+	}
+	err = m.op("release", id)
+	if answered(err) && !noted {
+		_ = os.Remove(m.unlockNote(id))
+	}
+	return err
+}
+func (m peerLockMember) Renew(id string) error { return m.op("renew", id) }
 
 // localLockMember is this server's own lease.
 // override means the admin typed OVERRIDE to take over an expired lock of the pair member.

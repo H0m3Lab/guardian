@@ -116,6 +116,9 @@ for app in $(apps_order); do
       esac
     done < <(jq -r --arg s "$svc" '.services[$s].volumes[]? | select(.type=="bind") | [.source,.target] | @tsv' $J)
     [ $data = 1 ] || { problem "$svc: data not under appdata"; continue; }
+    # one that never got ready is still there: another app with the same service name must not fail on it
+    # only one with the drill's own label: your own container of that name stays, and the drill then says so
+    docker ps -aq --filter "name=^verify-$svc\$" --filter label=guardian.drill=1 | xargs -r docker rm -f >/dev/null 2>&1
     docker run -d --name verify-$svc --label guardian.drill=1 --network none --env-file $TMP/env "${args[@]}" "$img" >/dev/null 2>$TMP/run.err \
       || { problem "$svc: container would not start: $(head -1 $TMP/run.err)"; continue; }
     E() { docker exec verify-$svc sh -c "$1" </dev/null 2>&1; }

@@ -291,7 +291,9 @@ func Collect(ctx context.Context, s Settings, r Runner, now time.Time) *Facts {
 		}
 	}
 	// --- Exported container images: listed in the manifest, present on this server? ---
-	if out := f.Lib["OUT"]; out != "" {
+	if out := f.Lib["OUT"]; out == "" {
+		errf("%s: OUT not known", unreadImages)
+	} else {
 		if _, err := os.Stat(p(out + "/images/manifest.tsv")); err != nil {
 			errf("%s: %v", unreadImages, err)
 		}

@@ -22,6 +22,7 @@ import (
 	"regexp"
 	"strings"
 	"time"
+	"unicode"
 )
 
 // --- Defaults ---
@@ -520,7 +521,8 @@ func (c Credential) MarshalJSON() ([]byte, error) {
 
 // LoadCredential reads <dir>/<name>.cred (key=value lines: user, password; host is ignored).
 // The name cannot lead outside dir. Proven: config_test.go TestCredentialNameValidated.
-// Spaces at the end of a line are cut off, also those of a password.
+// Blanks at the end of a line are cut off, as a file made by hand easily has them. A login saved on the page that really
+// ends in one has the line "exact=1" and is taken as it is. Proven: config_test.go TestPasswordEndingInASpace.
 func LoadCredential(dir, name string) (Credential, error) {
 	if !idRe.MatchString(name) {
 		return Credential{}, errors.New("invalid credential name")
@@ -531,9 +533,10 @@ func LoadCredential(dir, name string) (Credential, error) {
 	}
 	defer f.Close()
 	var cr Credential
+	exact := false
 	sc := bufio.NewScanner(f)
 	for sc.Scan() {
-		k, v, ok := strings.Cut(strings.TrimSpace(sc.Text()), "=")
+		k, v, ok := strings.Cut(strings.TrimLeft(sc.Text(), " \t"), "=")
 		if !ok {
 			continue
 		}
@@ -542,13 +545,21 @@ func LoadCredential(dir, name string) (Credential, error) {
 			cr.User = v
 		case "password":
 			cr.password = v
+		case "exact":
+			exact = strings.TrimSpace(v) == "1"
 		}
+	}
+	if !exact {
+		cr = Credential{trimEnd(cr.User), trimEnd(cr.password)}
 	}
 	if cr.User == "" || cr.password == "" {
 		return Credential{}, fmt.Errorf("credential %s: user or password missing", name)
 	}
 	return cr, nil
 }
+
+// trimEnd cuts blanks off the end of s.
+func trimEnd(s string) string { return strings.TrimRightFunc(s, unicode.IsSpace) }
 
 // CredentialInfo says whether a credential file exists, without reading it.
 func CredentialInfo(dir, name string) (set bool, updated time.Time) {
@@ -573,7 +584,11 @@ func WriteCredential(dir, name, user, password string) error {
 		return errors.New("user and password are required (no line breaks, user ≤ 64, password ≤ 128 characters)")
 	}
 	p := filepath.Join(dir, name+".cred")
-	if err := writeAtomic(p, []byte("user="+user+"\npassword="+password+"\n"), 0o600); err != nil {
+	text := "user=" + user + "\npassword=" + password + "\n"
+	if trimEnd(user) != user || trimEnd(password) != password {
+		text += "exact=1\n"
+	}
+	if err := writeAtomic(p, []byte(text), 0o600); err != nil {
 		return errors.New("credential could not be written")
 	}
 	return nil

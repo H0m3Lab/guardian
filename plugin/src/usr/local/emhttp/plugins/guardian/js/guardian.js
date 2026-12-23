@@ -660,7 +660,7 @@
           var l = j.last && j.last.last, res = '<span class="ug-muted">' + (s.state === 'guardian' ? 'not run yet' : 'recorded once Guardian runs it') + '</span>';
           // exit 75 = skipped (paused, or a promote/demote was running): not a failure
           var skip = l && (l.paused || l.exit === 75);
-          if (l) res = skip ? badge('warning', l.paused ? 'skipped (paused)' : esc((l.note || 'skipped').replace(/^skipped: /, 'skipped: '))) : (l.exit === 0 ? badge('ok', 'ok') : badge('critical', 'exit ' + l.exit) +
+          if (l) res = skip ? badge('warning', l.paused ? 'skipped (paused)' : l.note || 'skipped') : (l.exit === 0 ? badge('ok', 'ok') : badge('critical', 'exit ' + l.exit) +
             ((l.tail || []).length || l.note ? '' : ' <small class="ug-muted">details in the script\'s own log</small>'));
           return '<tr><td>' + esc(JOB_LABEL[j.job] || j.job) + '</td><td><code>' + esc(j.spec) + '</code></td><td><code>' + esc(j.script) + '</code></td><td>' +
             esc(l ? when(l.start) + ' (' + l.seconds + ' s)' : '–') + '</td><td>' + res + '</td><td>' + esc(j.last && j.last.last_ok ? when(j.last.last_ok) : '–') + '</td></tr>' +

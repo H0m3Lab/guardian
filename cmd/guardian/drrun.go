@@ -8,7 +8,6 @@
 package main
 
 import (
-	"bufio"
 	"context"
 	"encoding/json"
 	"errors"
@@ -60,12 +59,12 @@ func drRun(cfgPath string, args []string) int {
 	hist := drHistory(pluginDir)
 	lock := drLock(cfg)
 	ctx := context.Background()
-	peerM := peerLockMember{ctx: ctx, cfg: cfg, paths: peerPathsFor(cfgPath)}
-	// a peer lock that cannot be given back is only logged: it expires there and then shows as stale
+	peerM := peerLockMember{ctx: ctx, cfg: cfg, paths: peerPathsFor(cfgPath), notes: pluginDir}
+	// a peer lock that cannot be given back now is noted, and the daemon goes on trying (peerLockMember.Release)
 	releaseAll := func() {
 		if spec.PeerLock {
 			if err := peerM.Release(id); err != nil {
-				appendLog("dr-run %s: peer lock release: %v", id, err)
+				appendLog("dr-run %s: peer lock release: %v (the daemon goes on trying)", id, err)
 			}
 		}
 		_ = lock.Release(id, cfg.ThisServer)
@@ -132,9 +131,9 @@ func drRun(cfgPath string, args []string) int {
 	// the root-only .raw file below, deleted when the run ends.
 	// Proven: redact_test.go TestRedactorHidesCredentialShapes (the filter; that every line passes: untested)
 	emit := func(line string) {
-		line = red.Line(line)
-		mu.Lock()
+		mu.Lock() // also for the filter: it remembers an open key block, and the lock renewal writes lines too
 		defer mu.Unlock()
+		line = red.Line(line)
 		if strings.Contains(line, dr.StillAnswersPrefix) {
 			stillAnswers = true
 		}
@@ -233,38 +232,31 @@ func drRun(cfgPath string, args []string) int {
 			return
 		}
 		defer f.Close()
-		rd := bufio.NewReaderSize(f, 64<<10)
-		var part []byte
+		lines := &dr.LineWriter{Emit: emit} // whole lines only: a secret cut in two would pass the filter
+		buf := make([]byte, 64<<10)
 		last := false
 		for {
-			chunk, err := rd.ReadSlice('\n')
-			part = append(part, chunk...)
-			switch {
-			case err == nil:
-				emit(strings.TrimRight(string(part), "\r\n"))
-				part = part[:0]
-			case errors.Is(err, bufio.ErrBufferFull):
-				emit(string(part)) // a very long line is shown in 64 KiB pieces, never blocks
-				part = part[:0]
-			default: // end of what is written so far
-				if last {
-					if len(part) > 0 {
-						emit(string(part))
-					}
-					return
+			n, _ := f.Read(buf)
+			_, _ = lines.Write(buf[:n])
+			if n > 0 {
+				continue
+			}
+			// end of what is written so far
+			if last {
+				lines.Flush()
+				return
+			}
+			select {
+			case <-exited:
+				// the script has exited, but its helpers (the scripts' "exec > >(tee ...)") may still be writing
+				// the final lines, e.g. "old primary still answers" (review r2): read on while any of them lives,
+				// at most 5 s, so a leftover background child can't keep the runner here
+				if time.Now().Before(drainUntil) && drlock.GroupAlive(cmd.Process.Pid, groupStart) {
+					time.Sleep(100 * time.Millisecond)
+					continue
 				}
-				select {
-				case <-exited:
-					// the script has exited, but its helpers (the scripts' "exec > >(tee ...)") may still be writing
-					// the final lines, e.g. "old primary still answers" (review r2): read on while any of them lives,
-					// at most 5 s, so a leftover background child can't keep the runner here
-					if time.Now().Before(drainUntil) && drlock.GroupAlive(cmd.Process.Pid, groupStart) {
-						time.Sleep(100 * time.Millisecond)
-						continue
-					}
-					last = true // one more pass picks up the final writes
-				case <-time.After(200 * time.Millisecond):
-				}
+				last = true // one more pass picks up the final writes
+			case <-time.After(200 * time.Millisecond):
 			}
 		}
 	}()

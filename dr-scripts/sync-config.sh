@@ -59,8 +59,10 @@ if docker info >/dev/null 2>&1; then
   done | sort -u | while read ref; do
     id=$(docker image inspect -f '{{.Id}}' "$ref" 2>/dev/null) || { log "image $ref not present locally"; continue; }
     # the image id is part of the file name: a new image gets a new file, an unchanged one is not saved again.
-    # The name is cut at 120 characters, so with a very long image name part of the id is lost
-    f="$(echo "$ref" | tr '/:' '__')_${id#sha256:}"; f="${f:0:120}.tar.zst"
+    # A long image name is cut (never the id) and gets a short hash of the whole name, so two of them never share a file.
+    # Proven: tests/dr-safety.sh "a new image with a very long name"
+    r=$(echo "$ref" | tr '/:' '__'); [ ${#r} -le 55 ] || r="${r:0:42}_$(echo "$ref" | sha256sum | cut -c1-12)"
+    f="${r}_${id#sha256:}"; f="${f:0:120}.tar.zst"
     if [ ! -s "$OUT/images/$f" ]; then
       # save under .partial first: a broken save must not look like a finished file
       if docker save "$ref" | zstd -T0 -3 -q > "$OUT/images/$f.partial"; then

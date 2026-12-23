@@ -12,20 +12,24 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"io"
 	"log"
 	"net/http"
 	"os"
 	"os/signal"
 	"path/filepath"
 	"sort"
+	"strings"
 	"sync"
 	"syscall"
 	"time"
+	"unicode"
 
 	"github.com/H0m3Lab/guardian/internal/api"
 	"github.com/H0m3Lab/guardian/internal/cluster"
 	"github.com/H0m3Lab/guardian/internal/config"
 	"github.com/H0m3Lab/guardian/internal/dr"
+	"github.com/H0m3Lab/guardian/internal/drlock"
 	"github.com/H0m3Lab/guardian/internal/drobs"
 	"github.com/H0m3Lab/guardian/internal/model"
 	"github.com/H0m3Lab/guardian/internal/peer"
@@ -34,7 +38,7 @@ import (
 )
 
 // daemon is the whole running state. mu guards the fields that a settings change swaps (cfg, p, pl, dr, cancelRun,
-// runDone); take what you need under mu, then work without it.
+// runDone, restoredFrom); take what you need under mu, then work without it.
 type daemon struct {
 	cfgPath      string
 	pluginDir    string
@@ -59,14 +63,15 @@ type daemon struct {
 	applyMu      sync.Mutex // one switch to new settings at a time
 	actionMu     sync.Mutex // one settings change (or DR prepare/start) at a time
 	nonces       dr.Nonces  // prepared DR actions waiting for start (single use)
-	lastGate     time.Time
-	sbPath       string // the Stackbrief file last written (removed when the integration is switched off)
+	gateMu       sync.Mutex // guards lastGate: the observer loop and a settings change can collect at the same time
+	lastGate     time.Time  // the last standby-check run that is in gate.jsonl
 }
 
 // runDaemon starts everything and blocks until SIGTERM/SIGINT. Returns 1 when the settings, the data dir or the
 // socket cannot be used. An unusable pool is not a reason to stop: it then runs on RAM.
 func runDaemon(cfgPath, dataOverride string, observeEvery, peerEvery time.Duration) int {
 	log.SetFlags(log.LstdFlags)
+	log.SetOutput(cleanLog{os.Stderr}) // what a BMC or a peer sends can end up in an error text
 	pluginDir := filepath.Dir(cfgPath)
 	versions := config.Versions{Dir: filepath.Join(pluginDir, "versions")}
 	// --- Settings: first start, fallback to a saved version, one version to go back to ---
@@ -90,14 +95,7 @@ func runDaemon(cfgPath, dataOverride string, observeEvery, peerEvery time.Durati
 			}
 		}
 	}
-	// raw (unredacted) DR output left by a killed runner: removed once no local DR action holds the lock (review r2)
-	if l, _, err := drLock(cfg).Current(); err == nil && (l == nil || l.Pid == 0) {
-		if raws, _ := filepath.Glob(filepath.Join(drRAMLogDir, "*.raw")); len(raws) > 0 {
-			for _, r := range raws {
-				_ = os.Remove(r)
-			}
-		}
-	}
+	removeRawOutput(drLock(cfg), drRAMLogDir)
 	// --- Data dir: the pool, or RAM when the pool is not there ---
 	dataDir, ram := cfg.DataDir, dataOverride != ""
 	if ram {
@@ -124,23 +122,26 @@ func runDaemon(cfgPath, dataOverride string, observeEvery, peerEvery time.Durati
 	for _, g := range readGate(st.Dir(), 1) { // never record the same standby-check run twice (restarts)
 		d.lastGate = g.Agreement.CheckAt
 	}
-	st.PrunePower(time.Now())
+	d.prunePower()
 
-	// --- Socket, then the background loops ---
+	// --- Poller and puller, then the socket, then the background loops ---
+	// The socket comes after startRun: a request that came in earlier found no poller and crashed. Proven:
+	// start_test.go TestFirstRequestFindsARunningDaemon.
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGTERM, syscall.SIGINT)
 	defer stop()
-
+	d.ctx = ctx
+	d.startRun(ctx, snap)
 	l, err := api.Listen(sockPath)
 	if err != nil {
 		log.Printf("socket: %v", err)
+		stop()
+		d.stopRun()
 		return 1
 	}
 	srv := &http.Server{Handler: api.Handler(d), ReadHeaderTimeout: 5 * time.Second}
 	go func() { _ = srv.Serve(l) }()
-
-	d.ctx = ctx
-	d.startRun(ctx, snap)
 	go d.housekeeping(ctx)
+	go d.unlockLoop(ctx)
 	go d.observerLoop(ctx)
 
 	log.Printf("guardian %s started as %s, %d target(s), %d peer(s), data in %s", version, cfg.ThisServer, len(cfg.Targets), len(cfg.Peers), dataDir)
@@ -292,10 +293,74 @@ func (d *daemon) housekeeping(ctx context.Context) {
 			return
 		case <-t.C:
 			d.saveSnapshot() // snapshot every minute so a restart shows the last known (then stale) data
+			removeRawOutput(drLock(d.config()), drRAMLogDir)
 		case <-day.C:
-			d.st.PrunePower(time.Now())
+			d.prunePower()
 		}
 	}
+}
+
+// prunePower drops power readings older than a week. A failure keeps the whole history and is only logged.
+func (d *daemon) prunePower() {
+	if err := d.st.PrunePower(time.Now()); err != nil {
+		log.Printf("power history not shortened: %v", err)
+	}
+}
+
+// removeRawOutput deletes the raw (unredacted) DR output that a killed runner left in RAM, never that of an action that
+// starts or runs. The files are listed before the lock is read: a runner attaches itself to the lock before it makes its
+// file, so the owner of a listed file is either seen on the lock or gone. The file of the lock's own id always stays, also
+// while no runner is attached yet. Proven: daemon_test.go TestRawOutputOfAKilledRunnerGoes.
+func removeRawOutput(lock drlock.Store, dir string) {
+	raws, _ := filepath.Glob(filepath.Join(dir, "*.raw"))
+	if len(raws) == 0 {
+		return
+	}
+	l, _, err := lock.Current()
+	if err != nil || (l != nil && l.Pid != 0) {
+		return
+	}
+	for _, r := range raws {
+		if l == nil || filepath.Base(r) != l.ID+".raw" {
+			_ = os.Remove(r)
+		}
+	}
+}
+
+// unlockLoop gives back DR locks on the pair member that could not be given back when their action ended. In a loop of
+// its own: the other server may take long to answer.
+func (d *daemon) unlockLoop(ctx context.Context) {
+	t := time.NewTicker(time.Minute)
+	defer t.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-t.C:
+			retryUnlocks(peerLockMember{ctx: ctx, cfg: d.config(), paths: d.peerPaths, notes: d.pluginDir}, time.Now())
+		}
+	}
+}
+
+// cleanLog removes control characters from log lines, so a text from a BMC or a peer cannot fake a log line or send
+// commands to the terminal of whoever reads the log. Proven: daemon_test.go TestLogLinesStayOneLine.
+type cleanLog struct{ w io.Writer }
+
+func (c cleanLog) Write(b []byte) (int, error) {
+	if _, err := io.WriteString(c.w, oneLine(string(b))+"\n"); err != nil {
+		return 0, err
+	}
+	return len(b), nil
+}
+
+// oneLine is s without the line break at its end; any other control character becomes a space.
+func oneLine(s string) string {
+	return strings.Map(func(r rune) rune {
+		if unicode.IsControl(r) {
+			return ' '
+		}
+		return r
+	}, strings.TrimRight(s, "\n"))
 }
 
 // observerLoop refreshes the DR facts and the Stackbrief file every observeEvery, until the daemon stops.
@@ -336,12 +401,23 @@ func (d *daemon) collectDR(ctx context.Context) {
 	d.mu.Lock()
 	d.dr = f
 	d.mu.Unlock()
-	if v := d.buildView(); v.Pair != nil && v.Pair.Agreement != nil && v.Pair.Agreement.CheckAt.After(d.lastGate) {
-		d.lastGate = v.Pair.Agreement.CheckAt
-		rec := map[string]any{"recorded_at": time.Now().UTC(), "agreement": v.Pair.Agreement, "pair_state": v.Pair.State, "server": cfg.ThisServer}
-		if err := d.st.AppendLine("gate.jsonl", rec, 1<<20); err != nil {
-			log.Printf("gate record: %v", err)
-		}
+	d.recordGate(d.buildView().Pair, cfg.ThisServer)
+}
+
+// recordGate adds the comparison to gate.jsonl, once per standby-check run. Proven: daemon_test.go TestGateRecordedOnce.
+func (d *daemon) recordGate(p *drobs.PairView, server string) {
+	if p == nil || p.Agreement == nil {
+		return
+	}
+	d.gateMu.Lock()
+	defer d.gateMu.Unlock()
+	if !p.Agreement.CheckAt.After(d.lastGate) {
+		return
+	}
+	d.lastGate = p.Agreement.CheckAt
+	rec := map[string]any{"recorded_at": time.Now().UTC(), "agreement": p.Agreement, "pair_state": p.State, "server": server}
+	if err := d.st.AppendLine("gate.jsonl", rec, 1<<20); err != nil {
+		log.Printf("gate record: %v", err)
 	}
 }
 
@@ -365,7 +441,7 @@ func (d *daemon) buildView() cluster.View {
 	cfg, p, pl, dr := d.cfg, d.p, d.pl, d.dr
 	d.mu.RUnlock()
 	self := cluster.Self{Name: cfg.ThisServer, Version: version, Config: d.public(), Targets: p.Snapshot(),
-		StaleLimit: cfg.StaleLimit(), DR: dr, AllowStandbyContainers: cfg.DR.AllowStandbyContainers,
+		StaleLimit: cfg.StaleLimit(), DR: dr,
 		PairPeer: cfg.DR.PairPeer, PeerAddresses: map[string][]string{}}
 	for _, p := range cfg.Peers {
 		self.PeerAddresses[p.Name] = p.Addresses
@@ -379,7 +455,14 @@ func (d *daemon) buildView() cluster.View {
 func (d *daemon) View() any {
 	v := d.buildView()
 	return map[string]any{"view": v, "gate": readGate(d.st.Dir(), 14), "info": map[string]any{"this_server": v.ThisServer, "version": version,
-		"started_at": d.start.UTC(), "ram_mode": d.ramMode, "restored_from": d.restoredFrom}}
+		"started_at": d.start.UTC(), "ram_mode": d.ramMode, "restored_from": d.restored()}}
+}
+
+// restored is the saved version the daemon runs on because config.json was not valid ("" = config.json itself).
+func (d *daemon) restored() string {
+	d.mu.RLock()
+	defer d.mu.RUnlock()
+	return d.restoredFrom
 }
 
 // PeerReport is what a paired server gets for `v1 status`: this server's own readings with 24 hours of power history,

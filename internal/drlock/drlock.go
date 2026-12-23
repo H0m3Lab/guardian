@@ -397,8 +397,9 @@ type Member interface {
 // taken is released again and the refusal is returned.
 // The fixed order makes two servers that start at the same time compete for the same first lock, so they never hold
 // one each. Proven (order and release): drlock_test.go TestAcquireAllOrderAndRollback.
-// The member that failed is not released: if it did take the lease and only its answer got lost, that lease runs out:
-// free on its own server, stale when it was taken for the pair member.
+// The member that failed is asked to release too: it may have taken the lease and only its "yes" got lost, which would
+// leave a stale lock there. Somebody else's lease is never touched by this: Release checks the id and the holder. Proven:
+// drlock_test.go TestLostAnswerIsGivenBack.
 func AcquireAll(members []Member, id, action string, lease time.Duration) error {
 	sorted := append([]Member(nil), members...)
 	for i := 1; i < len(sorted); i++ {
@@ -409,6 +410,7 @@ func AcquireAll(members []Member, id, action string, lease time.Duration) error 
 	var taken []Member
 	for _, m := range sorted {
 		if err := m.Acquire(id, action, lease); err != nil {
+			_ = m.Release(id)
 			for k := len(taken) - 1; k >= 0; k-- {
 				_ = taken[k].Release(id)
 			}

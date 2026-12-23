@@ -6,7 +6,6 @@ package cluster
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
 	"log"
 	"sync"
@@ -223,6 +222,3 @@ func (p *Puller) Links() []PeerLink {
 	}
 	return out
 }
-
-// marshal helper for tests
-func toJSON(v any) []byte { b, _ := json.Marshal(v); return b }

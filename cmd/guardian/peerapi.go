@@ -77,7 +77,7 @@ func appendLog(format string, a ...any) {
 		return
 	}
 	defer f.Close()
-	fmt.Fprintf(f, "%s "+format+"\n", append([]any{time.Now().Format("2006/01/02 15:04:05")}, a...)...)
+	fmt.Fprintf(f, "%s %s\n", time.Now().Format("2006/01/02 15:04:05"), oneLine(fmt.Sprintf(format, a...)))
 }
 
 // --- Plugin removal ---

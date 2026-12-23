@@ -5,6 +5,7 @@ package drobs
 import (
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 )
 
@@ -67,5 +68,16 @@ func TestReadLibPrefersConfThenLib(t *testing.T) {
 	v, _, src, err = ReadLib(root, "/s", "/h")
 	if err != nil || src != "dr.conf" || v["POOL"] != "newpool" {
 		t.Fatalf("dr.conf first: %v %s %v", err, src, v)
+	}
+}
+
+// A setting that is there but unreadable is reported. Before, its default was used and the observer looked in the wrong place.
+func TestBadSettingIsNotTheDefault(t *testing.T) {
+	v, un := LibFromConf("POOL=p\nFREQ_DS=\"a\"\nSERVICE_IP=198.18.0.10\nLANIF=br0\nOUT=$(x)\nLOGDIR=/a b\nNIGHT_DS=\"$x\"\n", "/s", "/h")
+	if got := strings.Join(un, " "); got != "NIGHT_DS OUT STATE LOGDIR" {
+		t.Errorf("not parsed: %q (values %v)", got, v)
+	}
+	if _, un := LibFromConf("POOL=p\nFREQ_DS=\"a\"\nSERVICE_IP=198.18.0.10\nLANIF=br0\nOUT=\"\"\n", "/s", "/h"); len(un) != 0 {
+		t.Errorf("empty and missing settings have defaults: %v", un)
 	}
 }

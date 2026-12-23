@@ -335,3 +335,18 @@ func TestFirstRun(t *testing.T) {
 		t.Fatalf("missing file: saved version not used: %v", err)
 	}
 }
+
+// A login saved on the page is used exactly as typed; blanks behind a line of a file made by hand still go.
+func TestPasswordEndingInASpace(t *testing.T) {
+	dir := t.TempDir()
+	if err := WriteCredential(dir, "bmc", "reader", canary+" "); err != nil {
+		t.Fatal(err)
+	}
+	if c, err := LoadCredential(dir, "bmc"); err != nil || c.Password() != canary+" " {
+		t.Errorf("saved with a space at the end, loaded without (%v)", err)
+	}
+	os.WriteFile(filepath.Join(dir, "hand.cred"), []byte("user=reader \r\n password="+canary+" \t\r\n"), 0o600)
+	if c, err := LoadCredential(dir, "hand"); err != nil || c.User != "reader" || c.Password() != canary {
+		t.Errorf("file made by hand: user %q (%v)", c.User, err)
+	}
+}

@@ -120,9 +120,7 @@ func (p *Poller) loop(ctx context.Context, server string, t config.Target) {
 
 	for {
 		start := p.now()
-		// Storage and event log are read together, as soon as either is due. A failed pass keeps its old time, so it is
-		// tried again at the next poll. IPMI targets have no storage pass, so for them this is true at every poll.
-		doEvents := start.Sub(ok.events) >= eventsEvery || start.Sub(ok.storage) >= eventsEvery
+		doEvents := eventsDue(t.Type, ok, start, eventsEvery)
 		doInv := start.Sub(ok.inventory) >= invEvery
 		st := model.TargetStatus{TargetID: t.ID, Kind: t.Type, PolledBy: p.cfg.ThisServer, LastAttempt: start}
 		var items []model.Item
@@ -156,7 +154,7 @@ func (p *Poller) loop(ctx context.Context, server string, t config.Target) {
 			ok.storage = start
 		}
 		if res.inventory {
-			ok.inventory = start
+			ok.inventory = inventoryTime(start, invEvery, items)
 		}
 		// a failed poll keeps the notes of the last good one (see store)
 		if err == nil {
@@ -171,6 +169,41 @@ func (p *Poller) loop(ctx context.Context, server string, t config.Target) {
 		case <-time.After(time.Until(start.Add(sensorsEvery))):
 		}
 	}
+}
+
+// eventsDue: storage and event log are read together, as soon as either is due. A failed pass keeps its old time, so it is
+// tried again at the next poll. IPMI targets have no storage pass, so only their event log counts.
+// Proven: passes_test.go TestIPMIEventLogFollowsItsInterval
+func eventsDue(kind string, ok passTimes, now time.Time, every time.Duration) bool {
+	return now.Sub(ok.events) >= every || kind == "redfish" && now.Sub(ok.storage) >= every
+}
+
+// inventoryRetry is when an inventory with a gap is read again: not at the next poll (a slow BMC needs minutes for it),
+// and not only after a day.
+const inventoryRetry = time.Hour
+
+// inventoryTime is the time to remember for an inventory that was read at now: earlier when a part is missing, so that the
+// next one comes after inventoryRetry. Proven: passes_test.go TestInventoryWithAGapIsReadAgainSoon
+func inventoryTime(now time.Time, every time.Duration, items []model.Item) time.Time {
+	if len(redfish.Gap(items)) > 0 && every > inventoryRetry {
+		return now.Add(inventoryRetry - every)
+	}
+	return now
+}
+
+// fillGaps adds the previous items of a kind that could not be read completely now; they keep their own observed time.
+// Proven: passes_test.go TestInventoryWithAGapIsReadAgainSoon
+func fillGaps(now, before []model.Item) []model.Item {
+	gap, have := redfish.Gap(now), map[string]bool{}
+	for _, it := range now {
+		have[it.Kind+"/"+it.Name] = true
+	}
+	for _, it := range before {
+		if gap[it.Kind] && it.State != model.Unknown && !have[it.Kind+"/"+it.Name] {
+			now = append(now, it)
+		}
+	}
+	return now
 }
 
 // passNotes: a slower pass that has not succeeded for 3 of its intervals is a visible gap, never silent.
@@ -330,7 +363,7 @@ func (p *Poller) pollRedfish(ctx context.Context, t config.Target, paths **redfi
 		ictx, icancel := context.WithTimeout(ctx, inventoryBudget)
 		if inv, err := redfish.CollectInventory(ictx, c, **paths, t.ID, now, BiosKeys); err == nil {
 			p.mu.Lock()
-			p.inv[t.ID] = inv // replaced only by a complete read
+			p.inv[t.ID] = fillGaps(inv, p.inv[t.ID])
 			p.mu.Unlock()
 			res.inventory = true
 		} else {

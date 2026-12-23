@@ -72,8 +72,8 @@ func CheckScripts(dir string) (map[string]string, error) {
 }
 
 // rootOnly: p is a real file (or folder), owned by root, that nobody else can write.
-// Stops another user from getting a changed script run as root. The folders above p are not checked. Proven:
-// store_test.go TestCheckScriptUnsafe.
+// Stops another user from getting a changed script run as root. The folders above p are not checked here: see LooseParent.
+// Proven: store_test.go TestCheckScriptUnsafe.
 func rootOnly(p string, dir bool) error {
 	fi, err := os.Lstat(p)
 	if err != nil {
@@ -110,6 +110,50 @@ func CheckScript(dir, name string) error {
 		}
 	}
 	return nil
+}
+
+// LooseParent returns the first folder above dir in which somebody other than root could put another folder in dir's place
+// ("" = none). Only told on the page, never a reason to refuse: on Unraid the top of a pool is normally writable for
+// everyone, so refusing would stop replication and DR on nearly every server.
+// Not loose: a folder only root can write; a sticky one (like /tmp) where the next folder belongs to root; and one where the
+// next folder is a dataset of its own, because a mounted folder cannot be renamed or replaced. Proven: lines_test.go
+// TestLooseParent, TestIsMounted.
+func LooseParent(dir string) string {
+	if !filepath.IsAbs(dir) {
+		return ""
+	}
+	mounts, _ := os.ReadFile("/proc/self/mountinfo")
+	for d := filepath.Clean(dir); d != "/"; d = filepath.Dir(d) {
+		up := filepath.Dir(d)
+		fi, err := os.Lstat(d)
+		ui, uerr := os.Stat(up)
+		if err != nil || uerr != nil {
+			return ""
+		}
+		st, ok := fi.Sys().(*syscall.Stat_t)
+		us, uok := ui.Sys().(*syscall.Stat_t)
+		if !ok || !uok {
+			return ""
+		}
+		rootOnly := us.Uid == 0 && ui.Mode().Perm()&0o022 == 0
+		sticky := us.Uid == 0 && ui.Mode()&os.ModeSticky != 0 && st.Uid == 0
+		if !rootOnly && !sticky && !isMounted(string(mounts), d) {
+			return up
+		}
+	}
+	return ""
+}
+
+// isMounted reports whether something is mounted exactly at p, by the kernel's own list (/proc/self/mountinfo, where a
+// space in a path is written as \040).
+func isMounted(mountinfo, p string) bool {
+	p = strings.NewReplacer(`\`, `\134`, " ", `\040`, "\t", `\011`, "\n", `\012`).Replace(p)
+	for _, l := range strings.Split(mountinfo, "\n") {
+		if f := strings.Fields(l); len(f) > 4 && f[4] == p {
+			return true
+		}
+	}
+	return false
 }
 
 // ErrNoScript: the scheduled script is not in the scripts folder.
@@ -248,16 +292,24 @@ type Record struct {
 type History struct{ Path string }
 
 // Append adds one record and waits until it is on the flash. The runner writes the "started" record before the script
-// runs, and runs nothing when that fails.
+// runs, and runs nothing when that fails. A line that a power cut left half-written is ended first, or this record would be
+// glued to it and lost as well. Proven: store_test.go TestHistoryAfterAHalfLine.
 func (h History) Append(r Record) error {
 	if err := os.MkdirAll(filepath.Dir(h.Path), 0o700); err != nil {
 		return err
 	}
-	f, err := os.OpenFile(h.Path, os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o600)
+	f, err := os.OpenFile(h.Path, os.O_CREATE|os.O_APPEND|os.O_RDWR, 0o600)
 	if err != nil {
 		return err
 	}
 	b, _ := json.Marshal(r)
+	last := []byte{'\n'}
+	if fi, err := f.Stat(); err == nil && fi.Size() > 0 {
+		_, _ = f.ReadAt(last, fi.Size()-1)
+	}
+	if last[0] != '\n' {
+		b = append([]byte{'\n'}, b...)
+	}
 	if _, err := f.Write(append(b, '\n')); err != nil {
 		f.Close()
 		return err

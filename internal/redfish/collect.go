@@ -390,7 +390,8 @@ func CollectInventory(ctx context.Context, c *Client, p Paths, src string, now t
 			items = append(items, model.Item{Kind: "firmware", Name: "Firmware list", State: model.Unknown, Text: fmt.Sprintf("%d entries could not be read", failed), Observed: now, Source: src})
 		}
 	}
-	// BIOS settings are optional: when they cannot be read they are left out, and the pass still counts as done
+	// BIOS settings are optional: a BMC without them (404) is fine. Any other failure leaves a visible gap; the firmware
+	// list is still good. Proven: inventory_test.go TestFailedBIOSReadIsShown
 	if len(biosKeys) > 0 {
 		var bios struct {
 			Attributes map[string]any `json:"Attributes"`
@@ -403,7 +404,20 @@ func CollectInventory(ctx context.Context, c *Client, p Paths, src string, now t
 			}
 		} else if ctx.Err() != nil {
 			return nil, ctx.Err()
+		} else if !notFound(err) {
+			items = append(items, model.Item{Kind: "bios", Name: "BIOS settings", State: model.Unknown, Text: "could not be read", Observed: now, Source: src})
 		}
 	}
 	return items, nil
+}
+
+// Gap returns the kinds ("firmware", "bios") of which this inventory lacks a part that could not be read.
+func Gap(items []model.Item) map[string]bool {
+	g := map[string]bool{}
+	for _, it := range items {
+		if it.State == model.Unknown && (it.Name == "BIOS settings" || it.Name == "Firmware list") {
+			g[it.Kind] = true
+		}
+	}
+	return g
 }

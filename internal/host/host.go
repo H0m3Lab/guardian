@@ -7,6 +7,7 @@ package host
 import (
 	"bufio"
 	"context"
+	"errors"
 	"os"
 	"os/exec"
 	"strconv"
@@ -16,12 +17,16 @@ import (
 	"github.com/H0m3Lab/guardian/internal/model"
 )
 
-// DisksINI is Unraid's runtime disk state file.
-var DisksINI = "/var/local/emhttp/disks.ini"
+// DisksINI is Unraid's runtime disk state file. ZFSLoaded exists while the kernel's ZFS module is loaded.
+var (
+	DisksINI  = "/var/local/emhttp/disks.ini"
+	ZFSLoaded = "/sys/module/zfs"
+)
 
 // Collect returns one item per array/pool disk plus one per ZFS pool.
-// Returns an error only when both sources fail. When one fails, the items of the other are returned and nothing says
-// that a part is missing (a server without ZFS has no zpool command, so that alone is normal).
+// Returns an error only when both sources fail. When one fails, a warning takes the place of its items, so disks or pools
+// never just disappear. A server that does not use ZFS (no zpool command, or the module not loaded) is normal, not a
+// failure. Proven: host_test.go TestOneFailedSourceIsShown.
 func Collect(ctx context.Context, src string, now time.Time) ([]model.Item, error) {
 	var items []model.Item
 	// --- Array and pool disks, from Unraid's state file ---
@@ -87,6 +92,15 @@ func Collect(ctx context.Context, src string, now time.Time) ([]model.Item, erro
 	}
 	if err != nil && zerr != nil {
 		return nil, err
+	}
+	missing := func(kind, name string, why error) {
+		items = append(items, model.Item{Kind: kind, Name: name, State: model.Warning, Text: "could not be read: " + why.Error(), Observed: now, Source: src})
+	}
+	if err != nil {
+		missing("disk", "Disk list", err)
+	}
+	if _, merr := os.Stat(ZFSLoaded); zerr != nil && merr == nil && !errors.Is(zerr, exec.ErrNotFound) {
+		missing("pool", "ZFS pools", zerr)
 	}
 	return items, nil
 }

@@ -8,9 +8,9 @@ package main
 // line to jobs.jsonl. The only argument is a job name from a fixed list. Untrusted input: the script's output.
 
 import (
-	"bufio"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -167,26 +167,36 @@ func appendJobRun(dir string, rec JobRun) {
 	_ = st.AppendLine(jobsFile, rec, 1<<20)
 }
 
-// lastLines returns the last n lines of the file (read from at most its last 64 KB), secrets hidden.
-// Reading starts in the middle of a big file, so the first line can be only a part of one.
+// maxJobOutput is how much of a job's output is filtered to find its last lines.
+const maxJobOutput = 8 << 20
+
+// lastLines returns the last n lines of the file, secrets hidden. The filter sees whole lines from far before the end (at
+// most the last 8 MiB, without the line that this cuts): a line cut in two, or a key block whose first line is missing,
+// would get through it. Proven: hidden_test.go TestLastLinesHideSecretsInLongOutput.
 func lastLines(path string, n int, red *dr.Redactor) []string {
 	f, err := os.Open(path)
 	if err != nil {
 		return nil
 	}
 	defer f.Close()
-	if fi, err := f.Stat(); err == nil && fi.Size() > 64<<10 {
-		_, _ = f.Seek(fi.Size()-64<<10, 0)
+	cut := false
+	if fi, err := f.Stat(); err == nil && fi.Size() > maxJobOutput {
+		_, err = f.Seek(-maxJobOutput, io.SeekEnd)
+		cut = err == nil
 	}
 	var tail []string
-	sc := bufio.NewScanner(f)
-	sc.Buffer(make([]byte, 64<<10), 1<<20)
-	for sc.Scan() {
-		tail = append(tail, red.Line(sc.Text()))
+	lines := &dr.LineWriter{Emit: func(l string) {
+		if cut { // the rest of a line whose start was not read
+			cut = false
+			return
+		}
+		tail = append(tail, red.Line(l))
 		if len(tail) > n {
 			tail = tail[1:]
 		}
-	}
+	}}
+	_, _ = io.Copy(lines, f)
+	lines.Flush()
 	return tail
 }
 

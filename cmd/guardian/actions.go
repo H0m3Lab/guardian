@@ -46,7 +46,7 @@ func (d *daemon) OwnConfig() any {
 	if b, err := os.ReadFile(d.peerPaths.AuthorizedKeys[0]); err == nil {
 		managed = peer.ManagedPeers(b)
 	}
-	return map[string]any{"config": cfg, "credentials": creds, "restored_from": d.restoredFrom, "ram_mode": d.ramMode,
+	return map[string]any{"config": cfg, "credentials": creds, "restored_from": d.restored(), "ram_mode": d.ramMode,
 		"authorized_peers": managed, "config_path": d.cfgPath}
 }
 

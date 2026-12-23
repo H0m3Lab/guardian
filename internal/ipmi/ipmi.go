@@ -294,10 +294,10 @@ func (k *Conn) Events(ctx context.Context, fromID uint16, names map[uint8]string
 func severity(s string) string {
 	l := strings.ToLower(s)
 	switch {
+	case strings.Contains(l, "warn") || strings.Contains(l, "non-critical"): // before "critical", which it contains
+		return "warning"
 	case strings.Contains(l, "critical") || strings.Contains(l, "non-recoverable"):
 		return "critical"
-	case strings.Contains(l, "warn") || strings.Contains(l, "non-critical"):
-		return "warning"
 	case strings.Contains(l, "ok") || strings.Contains(l, "normal"):
 		return "ok"
 	}

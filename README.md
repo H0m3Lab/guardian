@@ -129,7 +129,7 @@ Go (version in `go.mod`), Docker for packaging:
 gofmt -l . && go vet ./... && go test ./...
 bash tests/dr-conf.sh
 sudo bash tests/dr-safety.sh                    # not on an Unraid server
-scripts/package.sh 0.5.0 "change note"          # dist/0.5.0/guardian-0.5.0-x86_64-1.txz + guardian.plg
+scripts/package.sh 0.5.2 "change note"          # dist/0.5.2/guardian-0.5.2-x86_64-1.txz + guardian.plg
 ```
 
 ## Releases and contributing

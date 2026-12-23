@@ -103,8 +103,8 @@ func socketClient(timeout time.Duration) *http.Client {
 		}}}
 }
 
-// getSocket prints one daemon reply as it is. Exit 1 only when the daemon does not answer: an error reply from the
-// daemon is printed too, but still exits 0.
+// getSocket prints one daemon reply as it is. Exit 1 when the daemon does not answer, answers with an error (printed
+// too) or stops halfway, so a script can rely on exit 0. Proven: start_test.go TestStatusCommandReportsAnError.
 func getSocket(path string, out io.Writer) int {
 	resp, err := socketClient(10 * time.Second).Get("http://guardian" + path)
 	if err != nil {
@@ -112,7 +112,14 @@ func getSocket(path string, out io.Writer) int {
 		return 1
 	}
 	defer resp.Body.Close()
-	_, _ = io.Copy(out, resp.Body)
+	if _, err := io.Copy(out, resp.Body); err != nil {
+		fmt.Fprintln(os.Stderr, "reply cut off:", err)
+		return 1
+	}
+	if resp.StatusCode != http.StatusOK {
+		fmt.Fprintln(os.Stderr, "daemon answered:", resp.Status)
+		return 1
+	}
 	return 0
 }
 

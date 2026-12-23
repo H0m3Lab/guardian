@@ -4,7 +4,9 @@ package store
 
 import (
 	"bufio"
+	"bytes"
 	"encoding/json"
+	"errors"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -57,23 +59,31 @@ func writeAtomic(path string, v any) error {
 	if err != nil {
 		return err
 	}
+	return replaceFile(path, b)
+}
+
+// replaceFile swaps in the new content only when all of it is on the disk; on any error the old file stays. Proven:
+// store_test.go TestFullDiskKeepsTheHistory.
+func replaceFile(path string, b []byte) error {
 	tmp := path + ".tmp"
 	f, err := os.OpenFile(tmp, os.O_CREATE|os.O_TRUNC|os.O_WRONLY, 0o600)
 	if err != nil {
 		return err
 	}
-	if _, err := f.Write(b); err != nil {
-		f.Close()
-		return err
+	_, err = f.Write(b)
+	if err == nil {
+		err = f.Sync()
 	}
-	if err := f.Sync(); err != nil {
-		f.Close()
-		return err
+	if cerr := f.Close(); err == nil {
+		err = cerr
 	}
-	if err := f.Close(); err != nil {
-		return err
+	if err == nil {
+		err = os.Rename(tmp, path)
 	}
-	return os.Rename(tmp, path)
+	if err != nil {
+		_ = os.Remove(tmp)
+	}
+	return err
 }
 
 // ReadJSON reads a file written by WriteJSON. Missing and damaged both come back as an error; callers then start empty.
@@ -138,30 +148,28 @@ func readPower(path string, since time.Time) ([]model.PowerSample, error) {
 }
 
 // PrunePower rewrites every power file keeping only the last PowerKeep.
-// A file that cannot be read is left as it is.
-func (s *Store) PrunePower(now time.Time) {
+// A file that cannot be read, or not rewritten (a full disk), is left as it is and reported.
+func (s *Store) PrunePower(now time.Time) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	files, _ := filepath.Glob(filepath.Join(s.dir, "power", "*.jsonl"))
+	var errs []error
 	for _, f := range files {
 		keep, err := readPower(f, now.Add(-PowerKeep))
 		if err != nil {
+			errs = append(errs, err)
 			continue
 		}
-		tmp := f + ".tmp"
-		out, err := os.OpenFile(tmp, os.O_CREATE|os.O_TRUNC|os.O_WRONLY, 0o600)
-		if err != nil {
-			continue
-		}
-		w := bufio.NewWriter(out)
+		var out bytes.Buffer
 		for _, p := range keep {
 			b, _ := json.Marshal(p)
-			w.Write(append(b, '\n'))
+			out.Write(append(b, '\n'))
 		}
-		w.Flush()
-		out.Close()
-		os.Rename(tmp, f)
+		if err := replaceFile(f, out.Bytes()); err != nil {
+			errs = append(errs, err)
+		}
 	}
+	return errors.Join(errs...)
 }
 
 // --- Small logs with a size limit (gate.jsonl, jobs.jsonl) ---
@@ -186,7 +194,7 @@ func (s *Store) AppendLine(name string, v any, maxBytes int64) error {
 			if i := indexByte(keep, '\n'); i >= 0 {
 				keep = keep[i+1:]
 			}
-			_ = os.WriteFile(p, keep, 0o600)
+			_ = replaceFile(p, keep) // failed: the old file is still whole and only stays longer
 		}
 	}
 	f, err := os.OpenFile(p, os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o600)

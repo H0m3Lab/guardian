@@ -43,3 +43,28 @@ func TestInventoryTimeoutIsAFailure(t *testing.T) {
 		t.Fatal("a pass that ran out of time must not count as complete")
 	}
 }
+
+// A failed BIOS read must show as a gap. A BMC that has no BIOS settings (404) is no gap.
+func TestFailedBIOSReadIsShown(t *testing.T) {
+	for code, want := range map[int]int{http.StatusInternalServerError: 1, http.StatusNotFound: 0} {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.URL.Path == "/redfish/v1/Systems/1/Bios" {
+				w.WriteHeader(code)
+				return
+			}
+			w.Write([]byte(`{}`))
+		}))
+		c, _ := New(srv.URL, "reader", "fake-test-secret-0001", "")
+		items, err := CollectInventory(context.Background(), c, Paths{System: "/redfish/v1/Systems/1"}, "t", timeNow(), []string{"BootMode"})
+		srv.Close()
+		n := 0
+		for _, it := range items {
+			if it.Kind == "bios" {
+				n++
+			}
+		}
+		if err != nil || n != want {
+			t.Errorf("HTTP %d: %d bios notes, want %d (%v)", code, n, want, err)
+		}
+	}
+}

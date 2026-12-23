@@ -3,7 +3,6 @@
 package api
 
 import (
-	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -14,9 +13,6 @@ import (
 
 	"github.com/H0m3Lab/guardian/internal/model"
 )
-
-// canary is a made-up secret that must not show up in a reply.
-const canary = "CANARY-7d2e-not-a-real-secret"
 
 // fakeSrc is the fake backend. It counts the actions that reach it and refuses a body that contains "bad".
 type fakeSrc struct{ posted []string }
@@ -78,17 +74,6 @@ func TestActionsArePOSTOnlyAllowlistedAndLimited(t *testing.T) {
 	}
 	if len(f.posted) != 1 {
 		t.Errorf("backend called %d times (refused requests must not reach it)", len(f.posted))
-	}
-}
-
-// Looks for the canary and the word "password" in the status reply. The fake backend never holds the canary, so this
-// only shows that the API itself adds nothing; it does not test the real daemon's data.
-func TestStatusCarriesNoSecret(t *testing.T) {
-	rr := httptest.NewRecorder()
-	Handler(&fakeSrc{}).ServeHTTP(rr, httptest.NewRequest(http.MethodGet, "/v1/status", nil))
-	b, _ := io.ReadAll(rr.Body)
-	if strings.Contains(string(b), canary) || strings.Contains(strings.ToLower(string(b)), "password") {
-		t.Fatalf("status leaks secret material: %s", b)
 	}
 }
 

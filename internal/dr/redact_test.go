@@ -125,3 +125,36 @@ func TestPWDKeysAreHidden(t *testing.T) {
 		}
 	}
 }
+
+// A password without quotes has no clear end: all of it goes, whatever is in it. Ordinary text after a word like "passbolt"
+// stays readable.
+func TestUnquotedSecretIsHiddenWhole(t *testing.T) {
+	r := NewRedactor(nil)
+	for _, l := range []string{
+		"DB_PASSWORD=ab,cd;SECRETPART", "DB_PASSWORD=my pass SECRETPART", "db_password: my pass SECRETPART",
+		`DB_PASSWORD="ab\"cd SECRETPART"`, `DB_PASSWORD='ab'SECRETPART`, `DB_PASSWORD="ab SECRETPART`,
+		"postgres://app:ab@SECRETPART@db:5432/app",
+	} {
+		if got := r.Line(l); strings.Contains(got, "SECRETPART") {
+			t.Errorf("%q -> %q", l, got)
+		}
+	}
+	for in, want := range map[string]string{
+		"  PROBLEM: passbolt: image(s) missing: x": "  PROBLEM: passbolt: *** missing: x",
+		`A_TOKEN="x" HOST=db`:                      "A_TOKEN=*** HOST=db",
+		"PASSWORD=":                                "PASSWORD=",
+	} {
+		if got := r.Line(in); got != want {
+			t.Errorf("%q -> %q, want %q", in, got, want)
+		}
+	}
+}
+
+func TestEnvSecretWithAComment(t *testing.T) {
+	d := t.TempDir()
+	os.MkdirAll(filepath.Join(d, "app1"), 0o700)
+	os.WriteFile(filepath.Join(d, "app1", ".env"), []byte("DB_PASSWORD=\""+canary+"\" # the database\n"), 0o600) // guard:allow (fake canary .env test fixture)
+	if got := NewRedactor(EnvSecrets([]string{d})).Line("connecting with " + canary); strings.Contains(got, canary) {
+		t.Fatal(got)
+	}
+}

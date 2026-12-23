@@ -102,7 +102,7 @@ func TestParseCheckLogTakesLastRun(t *testing.T) {
 2026-11-24 07:00:05 PROBLEM: peer only has a Trial license
 2026-11-24 07:00:11 === 1 problem(s)
 2026-11-25 07:00:01 === standby-check on srv-a, role primary
-2026-11-25 07:00:02 ok: peer 10.0.0.2 is standby
+2026-11-25 07:00:02 ok: peer 198.51.100.2 is standby
 2026-11-25 07:00:05 PROBLEM: peer only has a Trial license
 2026-11-25 07:00:06 PROBLEM: appdata on peer is stale (3 h, repl-x)
 2026-11-25 07:00:11 === 2 problem(s)
@@ -119,7 +119,7 @@ func TestParseCheckLogTakesLastRun(t *testing.T) {
 // every problem line standby-check.sh can print must map to an observer check (the gate compares them)
 func TestEveryStandbyCheckProblemHasACheck(t *testing.T) {
 	lines := []string{
-		"peer 10.0.0.2 role 'unreachable'", "appdata on peer is stale (277777 h, none)",
+		"peer 198.51.100.2 role 'unreachable'", "appdata on peer is stale (277777 h, none)",
 		"vms on peer is not read-only (off)", "partial receive left on peer: tank/appdata",
 		"peer pool: DEGRADED 40%", "Unraid version differs: here 7.4.0, peer 7.3.1",
 		"plugins differ: < a.plg", "peer only has a Trial license", "peer GUI is on port 80 (NPM needs it)",
@@ -172,7 +172,7 @@ func writeTree(t *testing.T, root string, files map[string]string) {
 func standbyTree(root string, t *testing.T, role string) {
 	writeTree(t, root, map[string]string{
 		"/boot/config/guardian/role":                     role + "\n",
-		"/boot/config/guardian/peer":                     "10.0.0.1\n",
+		"/boot/config/guardian/peer":                     "198.51.100.1\n",
 		"/boot/config/guardian/boot-guard.sh":            "#!/bin/bash\n",
 		"/boot/config/go":                                "/boot/config/guardian/boot-guard.sh\n",
 		"/boot/config/plugins/dynamix/dr.cron":           "*/15 * * * * /mnt/tank/projects/standby/replicate.sh frequent > /dev/null 2>&1\n5 * * * * /mnt/tank/projects/standby/sync-config.sh\n",
@@ -317,12 +317,12 @@ func TestComparePairVerdicts(t *testing.T) {
 			t.Errorf("%s: %s = %s, want %s", c.name, c.id, got, c.exp)
 		}
 	}
-	// skewed standby clock (+10 min): ages use the standby's own clock
+	// standby clock 10 minutes ahead: the age is still 40 minutes, the snapshot was made with the primary's clock
 	pf, sf = pairFacts(t, 40*time.Minute, "1", "1", "on")
 	v = ComparePair(Member{Server: "a", Facts: pf, Reachable: true},
 		Member{Server: "b", Facts: sf, Reachable: true, GeneratedAt: t0.Add(10 * time.Minute), FetchedAt: t0}, nil, t0)
-	if got := checkState(v, "fresh:appdata"); got != "critical" {
-		t.Errorf("skew: %s (40 min old on a clock 10 min ahead = 50 min)", got)
+	if got := checkState(v, "fresh:appdata"); got != "ok" {
+		t.Errorf("skew: %s", got)
 	}
 	// unreachable standby: never ok, and the role check reports it like standby-check does
 	v = ComparePair(Member{Server: "a", Facts: pf, Reachable: true}, Member{Server: "b", Facts: sf, Reachable: false}, nil, t0)
@@ -459,5 +459,56 @@ func TestAgreementOnlyRightAfterAStandbyCheckRun(t *testing.T) {
 	v = ComparePair(Member{Server: "a", Facts: pf, Reachable: true}, Member{Server: "b", Reachable: true}, nil, t0)
 	if checkState(v, "sfacts") != "unknown" || checkState(v, "role") != "missing" {
 		t.Fatalf("no-facts standby: %+v", v.Checks)
+	}
+}
+
+// --- 0.5.2 ---
+
+// Both servers' clocks differ. The age of a snapshot is measured with the clock that made it: the primary's.
+func TestSnapshotAgeUsesThePrimarysClock(t *testing.T) {
+	for _, c := range []struct {
+		name string
+		skew time.Duration // the standby's clock minus the primary's
+		age  time.Duration // the real age of the snapshot
+		want string
+	}{
+		{"standby 40 min ahead, fresh copy", 40 * time.Minute, 10 * time.Minute, "ok"},
+		{"standby 2 min behind, just made", -2 * time.Minute, time.Minute, "ok"},
+		{"standby 2 h behind, old copy", -2 * time.Hour, 90 * time.Minute, "critical"},
+		{"clocks equal, a second in the future", 0, -time.Second, "ok"},
+		{"clock was changed: dated in 3 hours", 0, -3 * time.Hour, "warning"},
+	} {
+		pf, sf := pairFacts(t, c.age, "111", "111", "on")
+		sf.ObservedAt = t0.Add(c.skew)
+		v := ComparePair(Member{Server: "a", Facts: pf, Reachable: true, GeneratedAt: t0, FetchedAt: t0},
+			Member{Server: "b", Facts: sf, Reachable: true, GeneratedAt: t0.Add(c.skew), FetchedAt: t0}, nil, t0)
+		if got := checkState(v, "fresh:appdata"); got != c.want || v.Datasets[0].State != c.want {
+			t.Errorf("%s: %s, want %s (age %d s)", c.name, got, c.want, v.Datasets[0].AgeS)
+		}
+		if a := checkState(v, "arrive:appdata"); c.want == "ok" && a != "missing" {
+			t.Errorf("%s: arriving check says %s", c.name, a)
+		}
+	}
+}
+
+func TestNoGUIPortIsNotOK(t *testing.T) {
+	for port, want := range map[string]string{"8080": "ok", "80": "warning", "": "warning"} {
+		pf, sf := pairFacts(t, 10*time.Minute, "111", "111", "on")
+		sf.GUIPort = port
+		v := ComparePair(Member{Server: "a", Facts: pf, Reachable: true, GeneratedAt: t0, FetchedAt: t0},
+			Member{Server: "b", Facts: sf, Reachable: true, GeneratedAt: t0, FetchedAt: t0}, nil, t0)
+		if got := checkState(v, "port"); got != want {
+			t.Errorf("port %q: %s, want %s", port, got, want)
+		}
+	}
+}
+
+func TestUnreadSettingIsShown(t *testing.T) {
+	pf, sf := pairFacts(t, 10*time.Minute, "111", "111", "on")
+	pf.LibUnparsed = []string{"NIGHT_DS"}
+	v := ComparePair(Member{Server: "a", Facts: pf, Reachable: true, GeneratedAt: t0, FetchedAt: t0},
+		Member{Server: "b", Facts: sf, Reachable: true, GeneratedAt: t0, FetchedAt: t0}, nil, t0)
+	if checkState(v, "settings:a") != "warning" || v.State == "ok" {
+		t.Errorf("nightly datasets are not looked at, and nothing says so: %s", v.Summary)
 	}
 }

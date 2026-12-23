@@ -59,3 +59,42 @@ func TestRestoreKeepsSlowPassItemsAndEarlyPublishRecordsPowerOnce(t *testing.T) 
 		t.Fatalf("power recorded %d times for one poll", samples)
 	}
 }
+
+// IPMI has no storage pass, so only the event log's own interval counts; before, the log was read at every poll.
+func TestIPMIEventLogFollowsItsInterval(t *testing.T) {
+	now := time.Date(2026, 12, 23, 12, 0, 0, 0, time.UTC)
+	read := passTimes{events: now.Add(-5 * time.Minute)}
+	for _, c := range []struct {
+		kind string
+		ok   passTimes
+		want bool
+	}{
+		{"ipmi-lan", passTimes{}, true}, {"ipmi-lan", read, false}, {"ipmi-local", passTimes{events: now.Add(-15 * time.Minute)}, true},
+		{"redfish", read, true}, {"redfish", passTimes{events: read.events, storage: read.events}, false},
+	} {
+		if got := eventsDue(c.kind, c.ok, now, 15*time.Minute); got != c.want {
+			t.Errorf("%s %+v: %v", c.kind, c.ok, got)
+		}
+	}
+}
+
+// BIOS settings that could not be read: read again after an hour, not after a day, and the last known ones stay.
+func TestInventoryWithAGapIsReadAgainSoon(t *testing.T) {
+	now := time.Date(2026, 12, 23, 12, 0, 0, 0, time.UTC)
+	day := 24 * time.Hour
+	old := []model.Item{{Kind: "bios", Name: "BootMode", State: model.OK, Text: "Uefi"}, {Kind: "firmware", Name: "Gone", State: model.OK}}
+	gap := []model.Item{{Kind: "firmware", Name: "BIOS", State: model.OK}, {Kind: "bios", Name: "BIOS settings", State: model.Unknown}}
+	if next := inventoryTime(now, day, gap).Add(day); next != now.Add(time.Hour) {
+		t.Errorf("next read at %v", next)
+	}
+	if next := inventoryTime(now, day, old).Add(day); next != now.Add(day) {
+		t.Errorf("complete inventory: next read at %v", next)
+	}
+	got := fillGaps(gap, old)
+	if len(got) != 3 || got[2].Name != "BootMode" {
+		t.Errorf("kept %+v", got)
+	}
+	if got := fillGaps(old, gap); len(got) != 2 {
+		t.Errorf("a complete inventory takes nothing from before: %+v", got)
+	}
+}

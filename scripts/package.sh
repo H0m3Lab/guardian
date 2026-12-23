@@ -8,7 +8,9 @@
 set -euo pipefail
 V=${1:?usage: scripts/package.sh <version> "<change note>" [--local]}; NOTE=${2:-"build $V"}; MODE=${3:-public}
 # the version goes into file names, both go into the manifest (XML) and shell code: allow only harmless characters
-[[ $V =~ ^[0-9]+\.[0-9]+\.[0-9]+(-[a-z0-9]+)?$ ]] || { echo "version must be X.Y.Z or X.Y.Z-tag"; exit 1; }
+# no dash in the version: Slackware's package tools split the file name at the dashes, so "1.0.0-rc1" would count as another
+# package and stay installed next to the next version
+[[ $V =~ ^[0-9]+\.[0-9]+\.[0-9]+([a-z][a-z0-9]*)?$ ]] || { echo "version must be X.Y.Z or X.Y.Zrc1 (no dash)"; exit 1; }
 [[ $NOTE =~ ^[A-Za-z0-9\ .,:()_-]+$ ]] || { echo "change note: letters, digits, space and .,:()_- only"; exit 1; }
 case $MODE in public|--local) ;; *) echo "third argument: --local or nothing"; exit 1;; esac
 cd "$(dirname "$0")/.."

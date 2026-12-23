@@ -96,6 +96,10 @@ problem.
 - **Lock:** one DR action at a time on the pair. Only the server set as "DR pair member" can take this server's lock.
   A lock held by the pair member that expired shows as STALE (it may still be running): taking over needs `OVERRIDE`.
   `guardian dr-busy` tells whether an action holds the lock; plugin updates are refused meanwhile.
+  When the link breaks before the other server's lock could be given back, a note stays in
+  `/boot/config/plugins/guardian/actions/<id>.unlock` and the daemon repeats it every minute until that server answers (at
+  most 30 days). Plugin removal keeps the note with the other settings; it goes on after a new install. If you pick another
+  pair member meanwhile, the note is dropped: the old partner then shows a stale lock until `OVERRIDE` or its next reboot.
 - **Emergency promote:** only after an emergency dry run (≤ 15 min). If the other server is not *confirmed off* (fresh
   BMC reading says off, nothing answers) you type `NOT CONFIRMED` too. `FORCE` is offered only when the dry run refused
   because the old primary still answers, never when the BMC says off but something answers (conflict).

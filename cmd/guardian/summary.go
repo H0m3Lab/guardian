@@ -124,9 +124,7 @@ func (d *daemon) writeSummary() {
 	b, _ := json.MarshalIndent(buildSummary(d.buildView(), time.Now()), "", " ")
 	if err := config.WriteFileNoFollow(cfg.Stackbrief.Path, append(b, '\n'), 0o644); err != nil {
 		log.Printf("stackbrief summary: %v", err)
-		return
 	}
-	d.sbPath = cfg.Stackbrief.Path
 }
 
 // removeSummary deletes the status file only if it is a regular file Guardian wrote.

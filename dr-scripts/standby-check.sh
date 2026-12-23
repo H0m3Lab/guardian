@@ -57,7 +57,12 @@ primary)
     [ "$a" = "$b" ] && ok "same plugins" || bad "plugins differ: $(diff <(echo "$a") <(echo "$b") | grep '^[<>]' | tr '\n' ' ')"
     peer 'ls /boot/config/*.key' | grep -qv Trial.key && ok "peer has a real license" || bad "peer only has a Trial license"
     pp=$(peer "sed -n 's/^PORT=\"\(.*\)\"/\1/p' /boot/config/ident.cfg")
-    [ "$pp" != 80 ] && ok "peer GUI port $pp (80/443 free for a reverse proxy)" || bad "peer GUI is on port 80 (a reverse proxy app on the promoted server needs it)"
+    # no answer is not "ok": without a PORT line Unraid uses 80. Proven: tests/dr-safety.sh
+    case $pp in
+      80) bad "peer GUI is on port 80 (a reverse proxy app on the promoted server needs it)";;
+      '') bad "peer GUI is on port 80, or its port could not be read";;
+      *) ok "peer GUI port $pp (80/443 free for a reverse proxy)";;
+    esac
     # Docker and VMs must be off there: a running app would write to data that replication replaces
     pe=$(peer "grep -h '^DOCKER_ENABLED\|^SERVICE' /boot/config/docker.cfg /boot/config/domain.cfg" | tr '\n' ' ')
     if [ "$pe" = 'DOCKER_ENABLED="no" SERVICE="disable" ' ]; then ok "peer Docker/VMs off"
