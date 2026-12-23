@@ -349,7 +349,12 @@ func (d *daemon) schedulePost(action string, body []byte) (any, error) {
 	case "schedule-off":
 		err = scheduleOff(cfg, d.pluginDir, false)
 	case "schedule-pause":
-		err = schedulePause(d.cfgPath, true)
+		// plain cron starts the scripts itself and never looks at the pause: saying "paused" would be false
+		if st := scheduleState(cfg, d.pluginDir, d.cfgPath).State; st != "guardian" {
+			err = errors.New("Guardian does not run this schedule, so it cannot pause it: let Guardian run it first, or edit the schedule file")
+		} else {
+			err = schedulePause(d.cfgPath, true)
+		}
 	case "schedule-resume":
 		err = schedulePause(d.cfgPath, false)
 	}
@@ -372,7 +377,7 @@ func errOK(err error) string {
 // depends on a removed plugin; the cron line would fall back anyway). Exit 0 when nothing to do or restored.
 // Settings that cannot be read also give 0: the schedule file is not known then, so there is nothing it can do.
 func scheduleRestoreCLI(cfgPath string) int {
-	cfg, err := config.Load(cfgPath)
+	cfg, err := loadConfig(cfgPath)
 	if err != nil || cfg.DR.CronFile == "" {
 		return 0
 	}

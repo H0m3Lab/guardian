@@ -61,7 +61,8 @@ done
 while IFS= read -r c; do zfs list -H "$c" >/dev/null 2>&1 || log "WARNING: $c was on the old primary at the last export but is MISSING here"; done \
   < <(cat $OUT/datasets.txt 2>/dev/null)
 [ -s $F/domain.cfg ] || log "no VM settings in the export (VM manager never used there?): VM settings stay as they are"
-[ -s $F/docker.cfg ] && [ -s $OUT/images/manifest.tsv ] || die "no config/image export in $OUT"
+# without apps in dr.conf the image list is rightly empty; it must still be there
+[ -s $F/docker.cfg ] && { [ -s $OUT/images/manifest.tsv ] || { [ -z "$APPS" ] && [ -e $OUT/images/manifest.tsv ]; }; } || die "no config/image export in $OUT"
 [ -s $OUT/networks.tsv ] || log "WARNING: no networks.tsv export - external Docker networks will not be recreated"
 zfs list $POOL/system >/dev/null 2>&1 || die "$POOL/system missing (docker.img/libvirt.img live there)"
 [ -z "$PROMOTE_HOOK" ] || root_file "$PROMOTE_HOOK" || die "PROMOTE_HOOK $PROMOTE_HOOK must be a regular file that only root can change (folder too)"
@@ -99,6 +100,7 @@ log "config applied (originals in $BK)"
 
 # role before address: boot-guard and the schedule must see a primary as soon as this server answers for the service IP
 echo primary > $ROLE_FILE; rm -f $HL/FENCED.txt
+rm -f $STATE/undo-*   # notes of the old primary about its own copies (replicate.sh)
 take_service_ip && log "took service IP $SERVICE_IP" || log "WARNING: could not add $SERVICE_IP"
 
 # ---- 4. Docker, images, apps

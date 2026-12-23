@@ -6,6 +6,38 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+## [0.5.1] - 2026-12-22
+
+**DR pair: update both servers together**, then copy the new `dr-scripts/` to both and repeat the dry runs.
+
+### Fixed (DR scripts)
+- **Replication could stop for good after one broken connection.** When the link dropped during a copy, or the standby could
+  not mount afterwards, the new snapshot was removed on the primary but stayed on the standby, and every later run failed
+  with "no common repl snapshot". A failed try is now taken back on both servers, and the next run finishes that when the
+  standby could not be reached, also after a power cut. Tested on real ZFS pools with five kinds of failure (a private test);
+  a real promote or demote was not tested.
+- `demote.sh` went on while a container kept running, so its last changes could be missing on the new primary. It stops now,
+  as it did for VMs, and says which container.
+- `demote.sh` logged "Docker stopped" and "datasets read-only" even when that had failed. Problems are named now.
+- A server with the VM manager switched off could not be demoted or replaced by a planned promote: its export always counted
+  as failed. A setup without apps (`APPS=""`) could not be promoted.
+
+### Fixed (page and daemon)
+- Replication page: a dataset set up on the primary only was not shown. Parts of the standby that could not be read
+  (containers, half-finished copies, image list) counted as fine; they are "unknown" now. No more false "Common snapshot"
+  alarm right after a replication.
+- Hardware: a disk that failed and was pulled out was not shown. (Tested with made-up files, not with a real pulled disk.)
+- A damaged `config.json`: the DR runner, the schedule, the upgrade check and the removal now use the same saved version as
+  the daemon.
+- Pause was offered while plain cron runs the DR schedule, where it did nothing but say "paused".
+- Preview restore refused a version with another BMC address.
+- Pairing failed on a server that never had an `authorized_keys` file.
+- Settings: renaming a target lost its port, profile and plain-http choice; readings of the old hardware stayed under the same
+  id; notes about a failed extra copy were not shown after an import or restore, or disappeared too fast. Changing the
+  telemetry folder now says that it needs a restart.
+- Disaster Recovery page: refreshes no longer pile up, or replace the check that is running.
+- An update waits for the old daemon to end.
+
 ### Docs
 
 - Plain-English comments in every file, section by section. No behaviour change. The DR scripts' hashes change with them:

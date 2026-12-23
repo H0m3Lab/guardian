@@ -81,7 +81,7 @@ func schedRun(cfgPath string, args []string) int {
 		fmt.Fprintln(os.Stderr, "unknown job")
 		return 2
 	}
-	cfg, err := config.Load(cfgPath)
+	cfg, err := loadConfig(cfgPath)
 	if err != nil || cfg.DR.ScriptsDir == "" {
 		// cannot know the scripts folder: let the cron line run the plain script (exit 70), DR must not stop
 		fmt.Fprintln(os.Stderr, "config:", err)

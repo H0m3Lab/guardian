@@ -226,13 +226,37 @@ func (d *daemon) apply(ctx context.Context, cfg *config.Config) {
 	oldSB := d.cfg.Stackbrief
 	d.mu.RUnlock()
 	d.mu.Lock()
-	d.cfg, d.restoredFrom = cfg, ""
+	if cfg != d.cfg { // a new login keeps the running settings, and so the notice that they are a saved version
+		d.restoredFrom = ""
+	}
+	snap = keepReadings(d.cfg.Targets, cfg.Targets, snap)
+	d.cfg = cfg
 	d.mu.Unlock()
 	if oldSB.Path != "" && (!cfg.Stackbrief.Enabled || cfg.Stackbrief.Path != oldSB.Path) {
 		removeSummary(oldSB.Path)
 	}
 	d.startRun(ctx, snap)
 	go d.collectDR(ctx)
+}
+
+// keepReadings drops the last readings of a target that now points at other hardware: they would be shown as the new
+// one's until its first good reading. Proven: daemon_test.go TestKeepReadingsOnlyForTheSameHardware.
+func keepReadings(old, now []config.Target, snap []model.TargetStatus) []model.TargetStatus {
+	where := func(ts []config.Target) map[string]string {
+		m := map[string]string{}
+		for _, t := range ts {
+			m[t.ID] = fmt.Sprint(t.Server, "|", t.Type, "|", t.URL, "|", t.Host, "|", t.Port)
+		}
+		return m
+	}
+	was, is := where(old), where(now)
+	var out []model.TargetStatus
+	for _, s := range snap {
+		if is[s.TargetID] == was[s.TargetID] {
+			out = append(out, s)
+		}
+	}
+	return out
 }
 
 // config returns the current settings. Treat them as read-only: a change makes a new Config and goes through apply.

@@ -480,7 +480,7 @@ func writeSpec(s RunSpec) error {
 // drBusy: exit 0 when a DR action holds the lock (the plugin refuses to upgrade then).
 // Exit 1 means "not busy", and is also the answer when the settings or the lock file cannot be read.
 func drBusy(cfgPath string) int {
-	cfg, err := config.Load(cfgPath)
+	cfg, err := loadConfig(cfgPath)
 	if err != nil {
 		return 1
 	}

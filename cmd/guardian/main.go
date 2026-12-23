@@ -116,6 +116,13 @@ func getSocket(path string, out io.Writer) int {
 	return 0
 }
 
+// loadConfig: the settings the daemon would use, so a damaged config.json means the same saved version for the DR runner,
+// the schedule, the upgrade guard and the removal. Proven: daemon_test.go TestCommandsUseTheSavedVersionToo.
+func loadConfig(cfgPath string) (*config.Config, error) {
+	c, _, err := config.LoadWithFallback(cfgPath, config.Versions{Dir: filepath.Join(filepath.Dir(cfgPath), "versions")})
+	return c, err
+}
+
 // pollOnce reads one target without the daemon and without saving anything. The result is printed even when the poll
 // failed, so the admin sees how far it got; the exit code is then 1.
 func pollOnce(cfgPath, target string) int {

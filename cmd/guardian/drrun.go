@@ -42,7 +42,7 @@ func drRun(cfgPath string, args []string) int {
 		return 2
 	}
 	id := args[0]
-	cfg, err := config.Load(cfgPath)
+	cfg, err := loadConfig(cfgPath)
 	if err != nil {
 		return 1
 	}

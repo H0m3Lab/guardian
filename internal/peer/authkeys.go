@@ -118,12 +118,22 @@ func SetAuthorized(files []string, name, line string, now time.Time) error {
 		path, backup string
 		orig         []byte
 		mode         os.FileMode
+		missing      bool // no such file yet: a server nobody ever gave an SSH key
 	}
 	var st []state
 	var want string
 	// First pass: read and check every file; nothing is written yet.
 	for i, f := range files {
 		fi, err := os.Lstat(f)
+		if os.IsNotExist(err) { // counts as empty; with keys in the other file this is drift, as before
+			if i == 0 {
+				want = OtherLinesHash(nil)
+			} else if want != OtherLinesHash(nil) {
+				return ErrDrift
+			}
+			st = append(st, state{path: f, mode: 0o600, missing: true})
+			continue
+		}
 		if err != nil {
 			return fmt.Errorf("%s: %w", f, err)
 		}
@@ -144,11 +154,29 @@ func SetAuthorized(files []string, name, line string, now time.Time) error {
 	}
 	restore := func(upto int) {
 		for j := 0; j <= upto && j < len(st); j++ {
+			if st[j].missing {
+				_ = os.Remove(st[j].path)
+				continue
+			}
 			_ = atomicWrite(st[j].path, st[j].orig, st[j].mode)
 		}
 	}
 	// Second pass: keep a copy, write, read back and compare.
 	for i := range st {
+		if st[i].missing {
+			if line == "" {
+				continue // nothing to take out of a file that is not there
+			}
+			if err := os.MkdirAll(filepath.Dir(st[i].path), 0o700); err != nil {
+				restore(i - 1)
+				return err
+			}
+			if err := atomicWrite(st[i].path, edit(nil, name, line), st[i].mode); err != nil {
+				restore(i)
+				return fmt.Errorf("write %s: %w", st[i].path, err)
+			}
+			continue
+		}
 		// never overwrite an existing copy (two edits in the same second must not lose the older one)
 		bk := fmt.Sprintf("%s.ug-bak-%s", st[i].path, now.UTC().Format("20060102-150405"))
 		for n := 2; fileExists(bk); n++ {

@@ -155,7 +155,8 @@ func ComparePair(p, s Member, allowContainers []string, now time.Time) PairView 
 	}
 
 	// --- Datasets: age, common snapshot and read-only on the standby ---
-	// The standby's own list is used when it has one, otherwise the primary's.
+	// Every dataset either server replicates: one that is set up on the primary only has no copy, and must show.
+	// Proven: drobs_test.go TestDatasetOnlyOnThePrimaryIsShown.
 	sClock := s.clock(now)
 	pds := map[string]Dataset{}
 	if pf != nil {
@@ -164,10 +165,17 @@ func ComparePair(p, s Member, allowContainers []string, now time.Time) PairView 
 		}
 	}
 	var names []Dataset
-	if sf != nil && len(sf.Datasets) > 0 {
-		names = sf.Datasets
-	} else if pf != nil {
-		names = pf.Datasets
+	listed := map[string]bool{}
+	for _, f := range []*Facts{sf, pf} {
+		if f == nil {
+			continue
+		}
+		for _, d := range f.Datasets {
+			if !listed[d.Name] {
+				listed[d.Name] = true
+				names = append(names, d)
+			}
+		}
 	}
 	for _, d := range names {
 		row := DatasetRow{Name: d.Name, Set: d.Set, GUIDMatch: "unknown", State: "unknown"}
@@ -205,7 +213,10 @@ func ComparePair(p, s Member, allowContainers []string, now time.Time) PairView 
 				// Can the next replication continue from here? The standby's newest snapshot must be among the
 				// primary's reported snapshots (the last 12) with the same GUID; the same name alone could be another
 				// snapshot. Proven (other GUID): drobs_test.go TestComparePairVerdicts.
-				if pd, ok := pds[d.Name]; ok && p.Reachable {
+				// A snapshot made after the primary last looked cannot be in its list yet: not known, not a mismatch.
+				// (Both times are the primary's clock: a snapshot keeps its creation time.)
+				newer := pf != nil && !last.Creation.Before(pf.ObservedAt.Truncate(time.Second))
+				if pd, ok := pds[d.Name]; ok && p.Reachable && !newer {
 					row.GUIDMatch = "no"
 					for _, ps := range pd.Snaps {
 						if ps.Name == last.Name {
@@ -253,7 +264,9 @@ func ComparePair(p, s Member, allowContainers []string, now time.Time) PairView 
 
 	// --- Standby pool: half-finished receive, health ---
 	if sf != nil && s.Reachable && sf.PoolMounted {
-		if len(sf.ResumeTokens) == 0 {
+		if sf.unread(unreadResume) {
+			add("resume", "No partial receive", "unknown", "could not be read on the standby", false)
+		} else if len(sf.ResumeTokens) == 0 {
 			add("resume", "No partial receive", "ok", "no partial receive on the standby", true)
 		} else {
 			add("resume", "No partial receive", "critical", "partial receive left on peer: "+strings.Join(sf.ResumeTokens, " "), true)
@@ -293,6 +306,8 @@ func ComparePair(p, s Member, allowContainers []string, now time.Time) PairView 
 		switch {
 		case sf.DockerEnabled == "no" && sf.VMService == "disable":
 			add("services", "Standby services off", "ok", "peer Docker/VMs off", true)
+		case sf.DockerEnabled == "yes" && sf.VMService == "disable" && sf.unread(unreadContainers):
+			add("services", "Standby services off", "unknown", "peer Docker is on, but its containers could not be listed", false)
 		case sf.DockerEnabled == "yes" && sf.VMService == "disable":
 			var other []string
 			for _, c := range sf.Containers {
@@ -320,7 +335,9 @@ func ComparePair(p, s Member, allowContainers []string, now time.Time) PairView 
 			add("cron", "Standby has the DR schedule", "warning", "peer standby cron missing", true)
 		}
 		if sf.PoolMounted {
-			if len(sf.ImagesMissing) == 0 {
+			if sf.unread(unreadImages) {
+				add("images", "Images on standby", "unknown", "no image list on the peer yet", false)
+			} else if len(sf.ImagesMissing) == 0 {
 				add("images", "Images on standby", "ok", fmt.Sprintf("all %d images on peer", sf.ImagesTotal), true)
 			} else {
 				add("images", "Images on standby", "warning", "images not yet on peer: "+strings.Join(sf.ImagesMissing, " "), true)

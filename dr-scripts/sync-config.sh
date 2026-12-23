@@ -41,6 +41,9 @@ if virsh list --all >/dev/null 2>&1; then
   # which VMs promote.sh starts, and their firmware settings
   virsh list --all --autostart --name | sed '/^$/d' > $OUT/vm/autostart.txt
   rsync -a --delete /etc/libvirt/qemu/nvram/ $OUT/vm/nvram/
+elif grep -qs '^SERVICE="\?disable' "$FLASH/domain.cfg" || [ ! -e "$FLASH/domain.cfg" ]; then
+  # switched off (or never used) on this server: nothing to export, and no VM for promote.sh to start
+  log "VM manager is off here, no VMs to export"; : > $OUT/vm/autostart.txt
 else
   log "libvirt not running, VM export skipped"; ERR=1
 fi

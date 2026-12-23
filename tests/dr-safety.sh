@@ -65,7 +65,8 @@ case \"\$*\" in
   *guardian:drill\ *) grep -qs mark \$f && echo 1; exit 0;;
 esac; exit 0"
   fake ssh "case \"\$*\" in *'cat '*) cat $T/peer-role;; *zfs*) shift \$((\$#-1)); bash -c \"\$1\";; *) exit 1;; esac"
-  fake docker 'exit 1'
+  # docker: off unless $T/docker-on exists; $T/containers = names that keep running after "docker stop"
+  fake docker "[ -e $T/docker-on ] || exit 1; echo \"docker \$*\" >> $C; case \$1 in ps) cat $T/containers;; esac; exit 0"
   fake virsh "echo \"virsh|\$1|\${@: -1}\" >> $C
 case \$1 in list) [ -e $T/vms-off ] || cat $T/vms;; dumpxml) [ \"\${@: -1}\" = Broken ] && exit 1; echo '<domain/>';; destroy) [ -e $T/vm-stuck ] || touch $T/vms-off;; esac; exit 0"
   # run <script> [options]: sets $out (its output) and $rc (its exit code); role <this server> <peer>: sets both roles
@@ -88,12 +89,28 @@ case \$1 in list) [ -e $T/vms-off ] || cat $T/vms;; dumpxml) [ \"\${@: -1}\" = B
   [ -s "$O/vm/Win 10.xml" ] && [ ! -e $O/vm/Win.xml ] && ok "VM name with a space exported" || fail "VM export: $(ls $O/vm)"
   [ $rc != 0 ] && [ "$(cat $O/vm/Broken.xml)" = last-good ] && [ ! -e $O/vm/Gone.xml ] && [ ! -e $O/state/sync-ok ] && ok "failed VM export: last good copy kept, export counts as failed" || fail "failed VM export overlooked: rc=$rc $(ls $O/vm)"
 
+  # a server that does not use VMs exports no VMs, and that is no failure (demote and a planned promote need the export)
+  cp "$B/virsh" "$T/virsh.keep"; fake virsh 'exit 1'; : > "$T/containers"; touch "$T/docker-on"
+  mkdir -p "$T/flash"; echo 'SERVICE="disable"' > "$T/flash/domain.cfg"; GUARDIAN_FLASH_DIR=$T/flash run sync-config.sh
+  [ $rc = 0 ] && [ -e $O/state/sync-ok ] && [ -e $O/vm/autostart.txt ] && [ ! -s $O/vm/autostart.txt ] && ok "VM manager switched off: the export is complete" || fail "VM-less export: rc=$rc $(tail -3 /mnt/pool1/backups/logs/standby-sync.log)"
+  rm -f $O/state/sync-ok; echo 'SERVICE="enable"' > "$T/flash/domain.cfg"; GUARDIAN_FLASH_DIR=$T/flash run sync-config.sh
+  [ $rc != 0 ] && [ ! -e $O/state/sync-ok ] && ok "VM manager on but not answering: still a failure" || fail "dead libvirt overlooked"
+  rm -f "$T/docker-on"; mv "$T/virsh.keep" "$B/virsh"; rm -f "$T/flash/domain.cfg"
+
   # demote: stops nothing when it cannot finish, and never goes on while a VM still runs
   run demote.sh
   [ $rc != 0 ] && [ "$(cat "$T/hl/role")" = primary ] && grep -q "config export FAILED" <<< "$out" && ! grep -q "virsh|shutdown" "$C" && ok "demote with a broken config export stops nothing" || fail "demote went on: rc=$rc"
   rm -f "$T/vms-off"; touch "$T/vm-stuck"; run demote.sh --no-final-sync
   grep -q 'virsh|shutdown|Win 10' "$C" && grep -q 'virsh|destroy|Win 10' "$C" && ok "demote shuts down a VM with a space in its name" || fail "demote: VM not stopped"
   [ $rc != 0 ] && [ "$(cat "$T/hl/role")" = primary ] && ok "demote stops while a VM keeps running" || fail "demote with a running VM: rc=$rc"
+  rm -f "$T/vm-stuck"; touch "$T/vms-off" "$T/docker-on"; echo stubborn > "$T/containers"; run demote.sh --no-final-sync
+  [ $rc != 0 ] && [ "$(cat "$T/hl/role")" = primary ] && grep -q "still running: stubborn" <<< "$out" && ok "demote stops while a container keeps running" || fail "demote with a running container: rc=$rc $out"
+  # it becomes the standby, and says what did not work instead of logging it as done
+  : > "$T/containers"; mkdir -p /boot/config; touch /boot/config/docker.cfg /boot/config/domain.cfg; cp "$B/zfs" "$T/zfs.keep"; cp "$B/pgrep" "$T/pgrep.keep"
+  fake pgrep 'exit 0'; fake zfs 'case "$1" in set) exit 1;; esac; exit 0'; run demote.sh --no-final-sync
+  [ "$(cat "$T/hl/role")" = standby ] && grep -q "WARNING: Docker or the VM manager still runs" <<< "$out" && grep -q "WARNING: .*read-only" <<< "$out" \
+    && ! grep -q "stopped and disabled\|datasets read-only" <<< "$out" && ok "demote names every step that did not work" || fail "demote hides failed steps: $out"
+  mv "$T/zfs.keep" "$B/zfs"; mv "$T/pgrep.keep" "$B/pgrep"; rm -rf /boot/config "$T/docker-on"
   role primary fenced; run demote.sh
   [ $rc != 0 ] && ! grep -q "virsh|shutdown" "$C" && ok "demote without a standby stops nothing" || fail "demote stopped things first"
 
@@ -102,6 +119,32 @@ case \$1 in list) [ -e $T/vms-off ] || cat $T/vms;; dumpxml) [ \"\${@: -1}\" = B
   run replicate.sh frequent --wait; [ $rc != 0 ] && ok "a final replication that could not start counts as failed" || fail "skipped replication reported as done"
   run replicate.sh frequent; [ $rc = 0 ] && ok "a scheduled one is just skipped" || fail "scheduled run: rc=$rc"
   rm "$B/flock"
+
+  # replication: a copy that broke off is taken back on both sides, and nothing else is ever destroyed.
+  # $T/peer-has = the snapshot of the broken try as both sides show it; $T/recv-fails, $T/gone = the peer breaks off / is gone
+  cp "$B/zfs" "$T/zfs.keep"; cp "$B/ssh" "$T/ssh.keep"; cp "$B/mbuffer" "$T/mbuffer.keep"; fake mbuffer 'cat >/dev/null'
+  fake zfs "echo \"zfs \$*\" >> $C; l=\${@: -1}
+case \"\$*\" in
+  *'-t snapshot'*' -r '*) echo \"\$l@repl-1\"; [ -e $T/peer-has ] && echo \"\$l@\$(cat $T/peer-has)\";;
+  *'-t snapshot'*) echo \"\$l@repl-1\";;
+  recv*) [ -e $T/recv-fails ] && { touch $T/gone; exit 1; };;
+esac; exit 0"
+  fake ssh "case \"\$*\" in *'cat '*) cat $T/peer-role;; *) [ -e $T/gone ] && [[ \"\$*\" != *'-o name pool1/'* || \"\$*\" == *'-t snapshot'* ]] && exit 255; while [[ \$1 != root@* ]]; do shift; done; shift; bash -c \"\$*\";; esac"
+  role primary standby; mkdir -p $O/state; rm -f $O/state/undo-*
+  run replicate.sh frequent
+  [ $rc = 0 ] && ! grep -q "zfs destroy" "$C" && ! ls $O/state/undo-* >/dev/null 2>&1 && ok "replication: a good run leaves no note" || fail "good run: rc=$rc $(tail -3 /mnt/pool1/backups/logs/standby-replicate.log)"
+  touch "$T/recv-fails"; run replicate.sh frequent
+  n=$O/state/undo-appdata; s=$(cut -d' ' -f1 $n 2>/dev/null)
+  [ $rc != 0 ] && [[ $s == repl-20* ]] && ! grep -q "zfs destroy" "$C" && ok "replication: standby gone, so nothing is removed and the note stays" || fail "broken copy: rc=$rc note=$(cat $n) $(grep destroy "$C")"
+  rm "$T/recv-fails" "$T/gone"; rm -f $O/state/undo-backups; echo "$s" > "$T/peer-has"; run replicate.sh frequent
+  [ $rc = 0 ] && [ "$(grep -c 'zfs destroy' "$C")" = 2 ] && [ "$(grep -c "^zfs destroy -r pool1/appdata@$s\$" "$C")" = 2 ] && [ ! -e $n ] \
+    && ok "replication: the next run takes exactly that snapshot back on both sides" || fail "undo: rc=$rc $(grep destroy "$C")"
+  rm "$T/peer-has"
+  for bad in "repl-20260101-000000 another-server" "repl-1 $(hostname)" "repl-20260101-000000;reboot $(hostname)" "-r $(hostname)"; do
+    echo "$bad" > $n; run replicate.sh frequent
+    [ $rc = 0 ] && ! grep -q "zfs destroy" "$C" && [ ! -e $n ] && ok "replication: the note '$bad' destroys nothing" || fail "note '$bad': rc=$rc $(grep destroy "$C")"
+  done
+  mv "$T/zfs.keep" "$B/zfs"; mv "$T/ssh.keep" "$B/ssh"; mv "$T/mbuffer.keep" "$B/mbuffer"
 
   # promote: only on complete copies, and only when the service IP can be checked
   role standby primary; for d in appdata backups system; do echo snap > "$T/ds/pool1_$d"; done

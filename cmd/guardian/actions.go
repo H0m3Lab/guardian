@@ -12,6 +12,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"path/filepath"
 	"strings"
 	"time"
 
@@ -139,7 +140,7 @@ func (d *daemon) Post(action string, body []byte) (any, error) {
 			return nil, err
 		}
 		if action == "import-preview" {
-			return d.preview(raw)
+			return d.preview(raw, "import")
 		}
 		return d.saveFrom(raw, "import")
 	case "restore":
@@ -155,7 +156,7 @@ func (d *daemon) Post(action string, body []byte) (any, error) {
 			return nil, api.Userf("version not found")
 		}
 		if req.Preview {
-			return d.preview(raw)
+			return d.preview(raw, "restore")
 		}
 		return d.saveFrom(raw, "restore")
 	case "credential":
@@ -284,7 +285,7 @@ func (d *daemon) incoming(raw []byte, reason string) (*config.Config, error) {
 		c.DR.DRDir = cur.DR.DRDir
 		c.DR.CronFile = cur.DR.CronFile // the schedule switch writes this file (M3b)
 	}
-	// a restored version was already in use on this server, so its addresses are trusted; "import" and "preview" are not
+	// a restored version was already in use on this server, so its addresses are trusted; an "import" is not
 	if reason != "edit" && reason != "restore" {
 		if err := sameCredentialHosts(cur, c, func(n string) bool { set, _ := config.CredentialInfo(d.pluginDir, n); return set }); err != nil {
 			return nil, err
@@ -321,9 +322,10 @@ func sameCredentialHosts(cur, c *config.Config, stored func(string) bool) error 
 	return nil
 }
 
-// preview shows what would change, line by line. Nothing is saved.
-func (d *daemon) preview(raw []byte) (any, error) {
-	c, err := d.incoming(raw, "preview")
+// preview shows what would change, line by line. Nothing is saved. reason is that of the save that may follow, so both
+// apply the same checks. Proven: daemon_test.go TestRestorePreviewAllowsAnOldAddress.
+func (d *daemon) preview(raw []byte, reason string) (any, error) {
+	c, err := d.incoming(raw, reason)
 	if err != nil {
 		return nil, err
 	}
@@ -355,8 +357,23 @@ func (d *daemon) save(c *config.Config, reason string) (any, error) {
 		warn = err.Error() // only the optional extra copy failed; config.json and the version are saved
 	}
 	d.log("settings saved (%s, version %s)", reason, id)
+	if n := d.dataDirNote(c.DataDir); n != "" {
+		warn = strings.TrimPrefix(warn+". "+n, ". ")
+	}
 	d.apply(d.ctxOrBackground(), c)
 	return map[string]any{"ok": true, "version": id, "warning": warn}, nil
+}
+
+// dataDirNote: the telemetry folder is opened at the start only. Says so when the saved one is not the one in use.
+// Proven: daemon_test.go TestDataDirNote.
+func (d *daemon) dataDirNote(want string) string {
+	if want == "" || (d.st != nil && filepath.Clean(want) == filepath.Clean(d.st.Dir())) {
+		return ""
+	}
+	if !dirUsable(want) {
+		return "the telemetry folder " + want + " does not exist yet; create it (best as its own dataset), then run: /etc/rc.d/rc.guardian restart"
+	}
+	return "the telemetry folder is used from the next start on; to use it now, run: /etc/rc.d/rc.guardian restart"
 }
 
 // --- Pairing: who may log in here over SSH ---

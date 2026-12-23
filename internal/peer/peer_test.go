@@ -172,6 +172,42 @@ func TestAuthorizedKeysRefusesDriftSymlinksAndInjection(t *testing.T) {
 
 // --- Key limits, pinned host keys, backup copies ---
 
+// 0.5.1: a server nobody ever gave an SSH key has no authorized_keys at all; pairing makes it.
+func TestAuthorizedKeysMadeWhenMissing(t *testing.T) {
+	dir := t.TempDir()
+	a, b := filepath.Join(dir, "flash", "authorized_keys"), filepath.Join(dir, "live", "authorized_keys")
+	line := AuthorizedLine(Pairing{Name: "peer1", Addresses: []string{"192.0.2.7"}, Key: strings.Fields(blob(7))[len(strings.Fields(blob(7)))-1]})
+	if !isManagedFor(line, "peer1") {
+		t.Fatalf("test line is not a managed line: %s", line)
+	}
+	if err := SetAuthorized([]string{a, b}, "peer1", "", time.Now()); err != nil || fileExists(a) {
+		t.Fatalf("removing from nothing: %v, file made: %v", err, fileExists(a))
+	}
+	if err := SetAuthorized([]string{a, b}, "peer1", line, time.Now()); err != nil {
+		t.Fatal(err)
+	}
+	for _, f := range []string{a, b} {
+		got, _ := os.ReadFile(f)
+		if string(got) != line+"\n" {
+			t.Errorf("%s: %q", f, got)
+		}
+	}
+	if err := SetAuthorized([]string{a, b}, "peer1", "", time.Now()); err != nil {
+		t.Errorf("unpair afterwards: %v", err)
+	}
+	// keys in one file, the other one missing: still drift, nothing written
+	c := filepath.Join(dir, "other")
+	if err := os.WriteFile(c, []byte("ssh-ed25519 "+blob(9)+" admin\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	gone := filepath.Join(dir, "gone", "authorized_keys")
+	for _, fs := range [][]string{{c, gone}, {gone, c}} {
+		if err := SetAuthorized(fs, "peer1", line, time.Now()); err != ErrDrift || fileExists(gone) {
+			t.Errorf("%v: %v", fs, err)
+		}
+	}
+}
+
 func TestAuthorizedLineRestrictsTheKey(t *testing.T) {
 	l := AuthorizedLine(Pairing{Name: "b", Addresses: []string{"192.0.2.2", "10.0.0.2"}, Key: blob(1), HostKey: blob(2)})
 	for _, want := range []string{`restrict,`, `from="192.0.2.2,10.0.0.2"`, `command="/usr/local/sbin/guardian peer-api b"`, ManagedMark + "b"} {

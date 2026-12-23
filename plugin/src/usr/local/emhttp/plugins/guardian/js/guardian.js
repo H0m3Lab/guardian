@@ -75,7 +75,7 @@
   function footer(d) {
     var i = d.info, v = d.view;
     return '<p class="ug-muted">This page: Guardian ' + esc(i.version) + ' on <b>' + esc(i.this_server) + '</b> · updated ' +
-      esc(new Date(v.generated_at).toLocaleTimeString()) + (i.ram_mode ? ' · <b>history in RAM (array not started)</b>' : '') +
+      esc(new Date(v.generated_at).toLocaleTimeString()) + (i.ram_mode ? ' · <b>history in RAM (telemetry folder not set, or not there at the start)</b>' : '') +
       (i.restored_from ? ' · <b>settings restored from saved version ' + esc(i.restored_from) + '</b>' : '') + '</p>';
   }
   // instanceLine: can this server reach the Guardian on that server, when was it last seen, is its clock off
@@ -265,10 +265,10 @@
           hardware(el);
         });
       });
-      // the graph loads after the page; without it the page is still complete, so a failure is ignored
+      // the graph loads after the page; without it the page is still complete
       get('power', '&server=' + encodeURIComponent(s.server) + '&hours=24').then(function (p) {
         var pe = document.getElementById('ug-power'); if (pe) pe.innerHTML = sparkline(p.samples);
-      }).catch(function () {});
+      }).catch(function (e) { var pe = document.getElementById('ug-power'); if (pe) pe.textContent = 'Not available: ' + e.message; });
     }).catch(function (e) { fail(el, e); });
   }
 
@@ -345,7 +345,7 @@
   }
   function targetRow(t) {
     var types = ['host', 'ipmi-local', 'ipmi-lan', 'redfish'];
-    return '<tr class="ug-trow">' +
+    return '<tr class="ug-trow"' + (t.id ? ' data-orig="' + esc(t.id) + '"' : '') + '>' +
       '<td><input name="id" value="' + esc(t.id) + '" size="14"></td><td><input name="server" value="' + esc(t.server) + '" size="9"></td>' +
       '<td><select name="type">' + types.map(function (x) { return '<option' + (x === t.type ? ' selected' : '') + '>' + x + '</option>'; }).join('') + '</select></td>' +
       '<td><input name="addr" value="' + esc(t.url || t.host || '') + '" size="22" placeholder="https://bmc or host"></td>' +
@@ -475,7 +475,8 @@
       c.targets = Array.prototype.map.call(tbody.querySelectorAll('tr'), function (tr) {
         var q = function (n) { return tr.querySelector('[name="' + n + '"]').value.trim(); };
         var t = { id: q('id'), server: q('server'), type: q('type') }, addr = q('addr');
-        var prev = old[t.id] || {};
+        var prev = old[tr.getAttribute('data-orig') || t.id] || {}; // data-orig: the id before it was renamed here
+        if (prev.type !== t.type) prev = {};
         if (t.type === 'redfish') { t.url = addr; t.profile = prev.profile || 'generic'; if (prev.insecure_http) t.insecure_http = true; }
         if (t.type === 'ipmi-lan') { t.host = addr; t.cipher = num(q('cipher')) || 3; if (prev.port) t.port = prev.port; }
         if (q('credential')) t.credential = q('credential');
@@ -486,7 +487,7 @@
       out.textContent = 'Saving…';
       post('config', { config: c }).then(function (r) {
         msg(out, true, 'Saved (version ' + (r.version || 'unchanged') + ').' + (r.warning ? ' Note: ' + r.warning : ''));
-        setTimeout(function () { settings(el); }, 1200);
+        setTimeout(function () { settings(el); }, r.warning ? 15000 : 1200); // time to read the note
       }).catch(function (e) { msg(out, false, 'Not saved: ' + e.message); });
     });
     // Credentials: sent once, then the fields are emptied
@@ -539,7 +540,7 @@
         esc(changes.length ? changes.join('\n') : '(no changes)') + '</pre><button type="button" class="ug-primary" id="ug-apply">Apply</button> <button type="button" id="ug-cancel">Cancel</button></div>';
       vm.querySelector('#ug-cancel').onclick = function () { vm.innerHTML = ''; };
       vm.querySelector('#ug-apply').onclick = function () {
-        apply().then(function (r) { msg(vm, true, 'Applied (version ' + (r.version || 'unchanged') + '). The previous settings stay in Saved versions.'); setTimeout(function () { settings(el); }, 1500); })
+        apply().then(function (r) { msg(vm, true, 'Applied (version ' + (r.version || 'unchanged') + '). The previous settings stay in Saved versions.' + (r.warning ? ' Note: ' + r.warning : '')); setTimeout(function () { settings(el); }, r.warning ? 15000 : 1500); })
           .catch(function (e) { msg(vm, false, 'Not applied: ' + e.message); });
       };
     }
@@ -594,8 +595,13 @@
   }
   // Draws the DR page: role, lock, the actions that fit the role, history and the schedule. Redraws every 5 s during a run.
   function dr(el) {
-    if (el.querySelector('.ug-dr-confirm')) return; // never refresh away an open confirmation
+    // never refresh away an open confirmation, or the check that leads to one (also when it opened during the request)
+    var busy = function () { return el.querySelector('.ug-dr-confirm, .ug-dr-busy'); };
+    clearTimeout(el.ugTimer); // one timer per page: the minute refresh must not start a second chain
+    if (busy()) { el.ugTimer = setTimeout(function () { dr(el); }, 5000); return; }
     get('dr').then(function (v) {
+      clearTimeout(el.ugTimer);
+      if (busy()) { el.ugTimer = setTimeout(function () { dr(el); }, 5000); return; }
       var h = '<div class="ug-note">Guardian runs your existing DR scripts here, unchanged. Every action is checked first ' +
         '(preview), then needs your confirmation. Only one DR action can run on the pair at a time.</div>';
       h += '<p><b>This server:</b> ' + esc(v.server) + ' · <b>role:</b> ' + esc(v.role) + ' · <b>DR pair member:</b> ' + esc(v.pair_peer || 'not set (Settings)') + '</p>';
@@ -626,14 +632,15 @@
         }).join('') + '</tbody></table>' : '<p class="ug-muted">No DR actions yet.</p>';
       h += '<pre id="ug-dr-out" class="ug-pre" style="display:none"></pre>';
       h += schedHTML(v.schedule, v.role);
-      if (v.schedule && v.schedule.paused) h = '<div class="ug-note ug-note-bad"><b>DR schedule PAUSED on this server</b> since ' + esc(when(v.schedule.paused_at)) +
+      if (v.schedule && v.schedule.paused && v.schedule.state !== 'guardian') h = '<div class="ug-note ug-note-bad"><b>A pause is set, but plain cron runs this schedule</b>, so its DR jobs still run. Resume below to clear it.</div>' + h;
+      else if (v.schedule && v.schedule.paused) h = '<div class="ug-note ug-note-bad"><b>DR schedule PAUSED on this server</b> since ' + esc(when(v.schedule.paused_at)) +
         ': its scheduled DR jobs are skipped (and their Uptime Kuma heartbeats stop) until you resume below.</div>' + h;
       el.innerHTML = h;
       wireDR(el);
       wireSched(el, v);
       // follow a running action: show its output and look again in 5 s
       var running = runs.some(function (r) { return r.state === 'running'; });
-      if (running) { var open = runs.filter(function (r) { return r.state === 'running'; })[0]; showLog(el, open.start.id); setTimeout(function () { dr(el); }, 5000); }
+      if (running) { var open = runs.filter(function (r) { return r.state === 'running'; })[0]; showLog(el, open.start.id); el.ugTimer = setTimeout(function () { dr(el); }, 5000); }
     }).catch(function (e) { fail(el, e); });
   }
   // ---- DR schedule (M3b): who runs the DR cron jobs, last runs, switch + pause ----
@@ -664,7 +671,8 @@
     h += '<div class="ug-dr-actions">';
     if (s.state === 'cron') h += '<button type="button" class="ug-sch-btn" data-a="schedule-on">Let Guardian run this schedule</button> ';
     if (s.state === 'guardian' && s.has_copy) h += '<button type="button" class="ug-sch-btn" data-a="schedule-off">Switch back to plain cron</button> ';
-    if (s.state !== 'missing') h += s.paused ? '<button type="button" class="ug-sch-btn" data-a="schedule-resume">Resume the DR schedule</button>' :
+    // only a schedule that runs through Guardian can be paused
+    if (s.paused || s.state === 'guardian') h += s.paused ? '<button type="button" class="ug-sch-btn" data-a="schedule-resume">Resume the DR schedule</button>' :
       '<button type="button" class="ug-sch-btn" data-a="schedule-pause">Pause this server\'s DR jobs</button>';
     h += '</div><div id="ug-sch-panel"></div>';
     return h;
@@ -713,7 +721,7 @@
     Array.prototype.forEach.call(el.querySelectorAll('.ug-dr-btn'), function (b) {
       b.onclick = function () {
         var panel = el.querySelector('#ug-dr-panel');
-        panel.innerHTML = '<p class="ug-muted">Checking both servers…</p>';
+        panel.innerHTML = '<p class="ug-muted ug-dr-busy">Checking both servers…</p>';
         var f = new URLSearchParams();
         setToken(f); f.set('action', 'dr-prepare');
         f.set('dr_action', b.getAttribute('data-a')); f.set('mode', b.getAttribute('data-m')); f.set('force', b.getAttribute('data-f'));

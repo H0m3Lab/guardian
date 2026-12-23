@@ -363,6 +363,53 @@ func TestComparePairVerdicts(t *testing.T) {
 }
 
 // The observer and standby-check.sh agree only when both name the same problems.
+// 0.5.1: a dataset only the primary replicates, parts that could not be read, and a primary that looked before the last run.
+func TestDatasetOnlyOnThePrimaryIsShown(t *testing.T) {
+	pf, sf := pairFacts(t, 10*time.Minute, "111", "111", "on")
+	extra := pf.Datasets[0]
+	extra.Name = "photos"
+	pf.Datasets = append(pf.Datasets, extra)
+	v := ComparePair(Member{Server: "a", Facts: pf, Reachable: true, GeneratedAt: t0, FetchedAt: t0},
+		Member{Server: "b", Facts: sf, Reachable: true, GeneratedAt: t0, FetchedAt: t0}, nil, t0)
+	if checkState(v, "fresh:photos") != "critical" || v.State != "critical" || len(v.Datasets) != len(pf.Datasets) {
+		t.Fatalf("a dataset without a copy is not shown: %s %+v", v.State, v.Datasets)
+	}
+}
+
+func TestUnreadPartsAreNeverOK(t *testing.T) {
+	for _, c := range []struct{ part, id string }{{unreadResume, "resume"}, {unreadContainers, "services"}, {unreadImages, "images"}} {
+		pf, sf := pairFacts(t, 10*time.Minute, "111", "111", "on")
+		sf.DockerEnabled, sf.VMService = "yes", "disable"
+		sf.ResumeTokens, sf.Containers, sf.ImagesMissing, sf.ImagesTotal = []string{}, []string{}, []string{}, 0
+		sf.Errors = []string{c.part + ": timed out"}
+		v := ComparePair(Member{Server: "a", Facts: pf, Reachable: true, GeneratedAt: t0, FetchedAt: t0},
+			Member{Server: "b", Facts: sf, Reachable: true, GeneratedAt: t0, FetchedAt: t0}, nil, t0)
+		if checkState(v, c.id) != "unknown" || v.State == "ok" {
+			t.Errorf("%s not read, but %s is %q (%s)", c.part, c.id, checkState(v, c.id), v.State)
+		}
+	}
+}
+
+func TestSnapshotNewerThanThePrimarysListIsNoMismatch(t *testing.T) {
+	pf, sf := pairFacts(t, 10*time.Minute, "111", "111", "on")
+	d := &sf.Datasets[0]
+	last := d.Snaps[len(d.Snaps)-1]
+	last.Name, last.GUID, last.Creation = "repl-new", "999", t0
+	d.Snaps = append(d.Snaps, last)
+	see := func() string {
+		v := ComparePair(Member{Server: "a", Facts: pf, Reachable: true, GeneratedAt: t0, FetchedAt: t0},
+			Member{Server: "b", Facts: sf, Reachable: true, GeneratedAt: t0, FetchedAt: t0}, nil, t0)
+		return v.Datasets[0].GUIDMatch
+	}
+	if got := see(); got != "unknown" {
+		t.Errorf("made after the primary looked: %q", got)
+	}
+	pf.ObservedAt = t0.Add(time.Minute)
+	if got := see(); got != "no" {
+		t.Errorf("the primary looked later and does not have it: %q", got)
+	}
+}
+
 func TestAgreementWithStandbyCheck(t *testing.T) {
 	pf, sf := pairFacts(t, time.Minute, "1", "1", "on")
 	sf.LicenseReal = false

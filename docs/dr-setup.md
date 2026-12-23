@@ -164,6 +164,9 @@ back later, run a planned promote on it.
 
 - **A script exits with code 3:** `dr.conf` is missing a value or has a bad one; the message names it.
 - **"peer role is 'unreachable'":** SSH between the servers fails: check the key, the `from=` address and the peer file.
-- **"no common repl snapshot":** the standby lost the last snapshot both sides share; seed that dataset again.
+- **"no common repl snapshot":** the newest `repl-` snapshot on the standby is not on the primary.
+  Up to 0.5.0 one broken connection could cause this. List both sides (`zfs list -t snapshot -o name -s createtxg POOL/DATASET`).
+  When the standby still has an older `repl-` snapshot that the primary has too, remove only the newer ones **on the standby**
+  (`zfs destroy -r POOL/DATASET@repl-...`) and the next run goes on. With no shared snapshot left, seed that dataset again.
 - **Logs:** `<LOGDIR>/standby-replicate.log`, `standby-sync.log`, `standby-check.log`, `standby-promote.log`;
   `/var/log/standby-verify.log` and `/var/log/boot-guard.log` on each server.

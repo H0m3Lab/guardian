@@ -28,7 +28,15 @@ func Collect(ctx context.Context, src string, now time.Time) ([]model.Item, erro
 	disks, err := parseDisksINI(DisksINI)
 	if err == nil {
 		for _, d := range disks {
-			// Empty slots are listed too and are skipped. That includes a slot whose disk is disabled and gone (DISK_NP_DSBL).
+			// DISK_NP_DSBL: the slot is disabled and its disk is gone. For parity it is also what an array without parity shows,
+			// so there it only counts when Unraid still knows which disk belongs in it (idSb).
+			// Proven: host_test.go TestRemovedDisabledDiskIsShown (with made-up files; not seen on a real server).
+			if d["status"] == "DISK_NP_DSBL" && (d["idSb"] != "" || !strings.HasPrefix(d["name"], "parity")) {
+				items = append(items, model.Item{Kind: "disk", Name: d["name"] + " (no disk)", State: model.Critical,
+					Text: strings.TrimSpace(d["idSb"] + " disabled and missing"), Observed: now, Source: src})
+				continue
+			}
+			// empty slots are listed too
 			if d["device"] == "" || d["status"] == "DISK_NP" || d["status"] == "DISK_NP_DSBL" {
 				continue
 			}

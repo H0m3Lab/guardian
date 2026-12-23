@@ -259,7 +259,7 @@ func Collect(ctx context.Context, s Settings, r Runner, now time.Time) *Facts {
 			}
 		}
 	} else {
-		errf("receive_resume_token: %v", err)
+		errf("%s: %v", unreadResume, err)
 	}
 	for _, set := range []struct{ name, v string }{{"frequent", "FREQ_DS"}, {"nightly", "NIGHT_DS"}} {
 		for _, ds := range strings.Fields(f.Lib[set.v]) {
@@ -292,6 +292,9 @@ func Collect(ctx context.Context, s Settings, r Runner, now time.Time) *Facts {
 	}
 	// --- Exported container images: listed in the manifest, present on this server? ---
 	if out := f.Lib["OUT"]; out != "" {
+		if _, err := os.Stat(p(out + "/images/manifest.tsv")); err != nil {
+			errf("%s: %v", unreadImages, err)
+		}
 		man := readSmall(p(out + "/images/manifest.tsv"))
 		for _, l := range strings.Split(man, "\n") {
 			fs := strings.Split(l, "\t")
@@ -320,9 +323,29 @@ func Collect(ctx context.Context, s Settings, r Runner, now time.Time) *Facts {
 				f.Containers = append(f.Containers, n)
 			}
 			sort.Strings(f.Containers)
+		} else {
+			errf("%s: %v", unreadContainers, err)
 		}
 	}
 	return f
+}
+
+// How a part that could not be read starts in Errors. ComparePair looks for these, so an empty list is never taken for
+// "nothing there". Kept in Errors, not in a new field: a server with an older version refuses reports with unknown fields.
+const (
+	unreadResume     = "receive_resume_token"
+	unreadContainers = "docker ps"
+	unreadImages     = "image list"
+)
+
+// unread: could this part not be read when the facts were collected?
+func (f *Facts) unread(part string) bool {
+	for _, e := range f.Errors {
+		if strings.HasPrefix(e, part+": ") {
+			return true
+		}
+	}
+	return false
 }
 
 // zfsNameRe: one pool or dataset name, no slash. It cannot start with "-", so a command never takes it for an option.

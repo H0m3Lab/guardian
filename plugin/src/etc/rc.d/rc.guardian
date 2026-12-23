@@ -50,7 +50,12 @@ stop() {
   fi
   rm -f $PID
   # a daemon started outside this script (or with a lost pid file) must not keep the pool busy
-  pkill -x -f "$BIN daemon.*" 2>/dev/null
+  # During an update its program file is already replaced, so "running" does not know it: wait for it here, or it would
+  # remove the socket of the new daemon when it ends
+  if pkill -x -f "$BIN daemon.*" 2>/dev/null; then
+    for _ in $(seq 1 20); do pgrep -x -f "$BIN daemon.*" >/dev/null || break; sleep 0.5; done
+    pkill -9 -x -f "$BIN daemon.*" 2>/dev/null
+  fi
   pkill -f "^ssh: /var/run/ugssh/" 2>/dev/null   # peer-link ssh masters (process title of a running master)
   return 0
 }
